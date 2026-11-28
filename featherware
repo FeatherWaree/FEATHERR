@@ -1,5 +1,4 @@
 -- Kit runtime revision: one shared Heartbeat, reusable non-overlapping workers and event-coalesced Zeno hit handling.
--- UI revision: layered charcoal cards, compact typography, category badges, live switches and matching search/favourites.
 -- Audit revision: parked shared frame signals, incremental reversible culling, event-driven lighting, and bounded ownership.
 -- Session ownership revision: cancellable workers, owned resources, lazy idle hooks, and specific spectate targets.
 -- Timing diagnostics revision: controller metadata getter and one-click measured report.
@@ -15,7 +14,7 @@
 -- Death fallback observes Humanoid.Died. It does not infer a killer.
 
 -- Paste your Discord webhook URL below. Recipients of this client can read it.
--- Use a dedicated webhook. Leave URL empty to disable the single startup report.
+-- Use a dedicated webhook. Leave URL empty to disable startup and feature-change messages.
 local FW_STARTUP_WEBHOOK = {
     URL = "https://discord.com/api/webhooks/1574538779861975061/BjHzqpYRoJkw3x48yYUwLlCEGTKxeFbce-nEl0DyGvWBJrvNjSfzmewrsqGZKKWPJv-v",
 }
@@ -158,6 +157,10 @@ function FWNoModules.CreateTaskScope(nativeTask)
                 end)
             end
             runtime.featureObjects[owner]=nil
+    end
+    function FWNoModules.RecordButtonState(entry,state)
+        local reporter=FWNoModules.Runtime.activityWebhook
+        if reporter then reporter.Record(entry,state)end
     end
     function FWNoModules.RunModuleCallbacks(owner, constructor, state)
         if not state then FWNoModules.CancelFeature(owner)
@@ -1407,6 +1410,7 @@ FWNoModules.FeatureDescriptions={
  ["Health"]="Displays the configured health overlay.",
  ["Hit Fix"]="Expands the local sword-swing input buffer. It does not confirm server-accepted hits.",
  ["Hit Reg Adjuster"]="Filters outgoing sword-hit requests using the selected rate and weapon cooldown. Early requests are dropped.",
+ ["Precise Hit Timing"]="Uses the reference High Hitreg subframe deadline wait while Adaptive Hit Timing is on. May increase frame time. Disable to use frame-driven timing.",
  ["Hitbox Expander"]="Enlarges configured target hitbox visuals or local targeting parts.",
  ["Infinite Jump"]="Allows repeated jump input using the supported movement behavior.",
  ["Item ESP"]="Highlights item locations using the available game data and selected visual options.",
@@ -4560,12 +4564,12 @@ function stopDesync()
 end
 
 local THEME = {
-	Panel      = Color3.fromRGB(16, 16, 19),
-	PanelTop   = Color3.fromRGB(21, 21, 25),
-	Card       = Color3.fromRGB(24, 24, 29),
-	CardHover  = Color3.fromRGB(31, 31, 37),
-	Input      = Color3.fromRGB(34, 34, 40),
-	Border     = Color3.fromRGB(43, 43, 50),
+	Panel      = Color3.fromRGB(9, 9, 10),
+	PanelTop   = Color3.fromRGB(5, 5, 6),
+	Card       = Color3.fromRGB(14, 14, 17),
+	CardHover  = Color3.fromRGB(23, 23, 26),
+	Input      = Color3.fromRGB(19, 19, 23),
+	Border     = Color3.fromRGB(38, 38, 43),
 	TextPrimary   = Color3.fromRGB(238, 238, 244),
 	TextSecondary = Color3.fromRGB(160, 160, 172),
 	TextDim       = Color3.fromRGB(112, 112, 124),
@@ -4614,114 +4618,6 @@ local function makeToggleSwitch(parent, default, onColor)
 	return track, setState
 end
 
-
--- Static charcoal surfaces. Animation runs only on interaction; no render/poll loop.
-FWNoModules.Chrome={}
-do
-    local api=FWNoModules.Chrome
-    local function make(kind,parent,properties)
-        local object=FWNoModules.OwnInstance(Instance.new(kind,parent))
-        for property,value in pairs(properties or{})do object[property]=value end
-        return object
-    end
-    local function round(object,radius)
-        local c=object:FindFirstChildOfClass("UICorner")or make("UICorner",object)
-        c.CornerRadius=UDim.new(0,radius)
-    end
-    local function border(object,transparency)
-        local line=object:FindFirstChildOfClass("UIStroke")or make("UIStroke",object)
-        line.Name="FWSurfaceBorder";line.ApplyStrokeMode=Enum.ApplyStrokeMode.Border
-        line.Color=THEME.Border;line.Thickness=1;line.Transparency=transparency or .35
-        return line
-    end
-    function api.Surface(object,radius,transparency)
-        object.BorderSizePixel=0;object.BackgroundColor3=THEME.Card
-        object.BackgroundTransparency=transparency or .15
-        round(object,radius or 7);border(object,.45)
-    end
-    function api.Window(object)
-        object.BackgroundColor3=THEME.Panel;object.BackgroundTransparency=0
-        round(object,12);border(object,.12)
-        if not object:FindFirstChild("FWPanelGradient")then
-            local gradient=make("UIGradient",object,{Name="FWPanelGradient",Rotation=90})
-            gradient.Color=ColorSequence.new(THEME.PanelTop,THEME.Panel)
-        end
-    end
-    function api.Header(object)
-        object.BackgroundColor3=THEME.PanelTop;round(object,12)
-        make("UIGradient",object,{Name="FWHeaderGradient",Rotation=90,Color=ColorSequence.new(Color3.fromRGB(27,27,33),THEME.PanelTop)})
-        make("Frame",object,{Name="FWHeaderRule",Size=UDim2.new(1,-24,0,1),Position=UDim2.new(0,12,1,-1),BackgroundColor3=THEME.Border,BackgroundTransparency=.25,BorderSizePixel=0,Active=false,ZIndex=object.ZIndex+1})
-    end
-    function api.Input(object)
-        api.Surface(object,6,0)
-        object.BackgroundColor3=THEME.Input;object.TextSize=13;object.TextScaled=false
-        object.TextColor3=THEME.TextPrimary
-    end
-    function api.Chip(object)
-        api.Surface(object,5,.25)
-        object.BackgroundColor3=THEME.Input;object.TextSize=11;object.TextColor3=THEME.TextSecondary
-    end
-    function api.State(object,enabled)
-        if not object then return end
-        object.BackgroundColor3=enabled and Color3.fromRGB(26,37,32)or THEME.Card
-        local mark=object:FindFirstChild("FWRowAccent")
-        if mark then mark.Visible=enabled==true end
-        local line=object:FindFirstChild("FWSurfaceBorder")
-        if line then line.Color=enabled and Color3.fromRGB(53,85,66)or THEME.Border end
-    end
-    function api.ModuleRow(object)
-        api.Surface(object,7,.15)
-        object.AutoButtonColor=false
-        if not object:FindFirstChild("FWRowAccent")then
-            local mark=make("Frame",object,{Name="FWRowAccent",Size=UDim2.fromOffset(3,16),Position=UDim2.new(0,7,.5,-8),BorderSizePixel=0,BackgroundColor3=THEME.OnColor,Visible=false,Active=false,ZIndex=object.ZIndex+1})
-            round(mark,2)
-        end
-    end
-    function api.CategoryRow(button,name)
-        api.Surface(button,8,.15);button.AutoButtonColor=false;button.TextTransparency=1
-        button.Size=UDim2.new(1,-16,0,42)
-        local badge=make("TextLabel",button,{Name="FWCategoryBadge",Text=name=="Favourites"and"★"or string.upper(string.sub(name,1,2)),Size=UDim2.fromOffset(28,26),Position=UDim2.new(0,10,.5,-13),TextSize=10,TextColor3=THEME.TextSecondary,Font=Enum.Font.GothamBold,BackgroundColor3=THEME.Input,BorderSizePixel=0,Active=false})
-        round(badge,6)
-        local label=make("TextLabel",button,{Name="FWCategoryLabel",Text=name,Position=UDim2.new(0,50,0,0),Size=UDim2.new(1,-125,1,0),BackgroundTransparency=1,TextSize=14,TextColor3=THEME.TextPrimary,TextXAlignment=Enum.TextXAlignment.Left,FontFace=button.FontFace,Active=false})
-        make("TextLabel",button,{Name="FWCategoryCount",Text="00",Position=UDim2.new(1,-67,0,0),Size=UDim2.new(0,30,1,0),BackgroundTransparency=1,TextSize=11,TextColor3=THEME.TextDim,Font=Enum.Font.Code,Active=false})
-        make("TextLabel",button,{Name="FWCategoryChevron",Text="›",Position=UDim2.new(1,-28,0,0),Size=UDim2.new(0,18,1,0),BackgroundTransparency=1,TextSize=20,TextColor3=THEME.TextDim,Active=false})
-        local function sync()
-            local enabled=button.TextColor3==Color3.fromRGB(78,173,73)
-            label.TextColor3=enabled and THEME.OnColor or THEME.TextPrimary
-            badge.TextColor3=enabled and THEME.OnColor or THEME.TextSecondary
-            button.BackgroundColor3=enabled and Color3.fromRGB(25,33,30)or THEME.Card
-        end
-        FWNoModules.Connect(button:GetPropertyChangedSignal("TextColor3"),sync);sync()
-    end
-    function api.Section(parent,text,order)
-        return make("TextLabel",parent,{Name="FWSectionHeading",Text="   "..string.upper(text),Size=UDim2.new(1,-16,0,24),BackgroundTransparency=1,TextSize=10,TextColor3=THEME.TextDim,TextXAlignment=Enum.TextXAlignment.Left,Font=Enum.Font.GothamBold,LayoutOrder=order or -1,Active=false})
-    end
-    function api.Toggle(button,name,enabled)
-        api.Surface(button,6,.5);button.Size=UDim2.new(1,0,0,34)
-        button.AutoButtonColor=false;button.TextTransparency=1
-        local label=make("TextLabel",button,{Name="FWToggleCaption",Text=name,BackgroundTransparency=1,Position=UDim2.new(0,12,0,0),Size=UDim2.new(1,-72,1,0),TextSize=13,TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd,FontFace=button.FontFace,Active=false})
-        local track,setSwitch=makeToggleSwitch(button,enabled,THEME.OnColor)
-        track.Position=UDim2.new(1,-46,.5,0);track.AnchorPoint=Vector2.new(0,.5);track.Active=false
-        local function update(value)
-            label.TextColor3=value and THEME.TextPrimary or THEME.TextSecondary
-            setSwitch(value)
-        end
-        update(enabled)
-        return update
-    end
-    function api.Slider(frame,label,track,fill)
-        frame.Size=UDim2.new(1,0,0,44)
-        label.TextSize=13;label.TextColor3=THEME.TextSecondary
-        track.BackgroundColor3=THEME.Input
-        fill.BackgroundColor3=THEME.Accent
-        local knob=make("Frame",fill,{Name="FWSliderKnob",Size=UDim2.fromOffset(8,8),AnchorPoint=Vector2.new(.5,.5),Position=UDim2.new(1,0,.5,0),BackgroundColor3=THEME.TextPrimary,BorderSizePixel=0,Active=false})
-        round(knob,4)
-    end
-    function api.Action(button)
-        api.Surface(button,6,.2);button.AutoButtonColor=false
-        button.Size=UDim2.new(1,0,0,34);button.TextSize=13
-    end
-end
 
 local function injectElements(mod, settingsCont, uniquePrefix)
 	mod.UpdateFunctions = mod.UpdateFunctions or {}
@@ -4891,16 +4787,15 @@ local function injectElements(mod, settingsCont, uniquePrefix)
 		btn.Size = UDim2.new(1,0,0,28)
 		btn.BackgroundTransparency = 1
 		btn.Text = "      - " .. btnName
-		btn.TextColor3 = Color3.fromRGB(180,180,180)
-		btn.TextSize = 20
+		btn.TextColor3 = Color3.fromRGB(183, 183, 193)
+		btn.TextSize = 18
 		btn.FontFace = Font.fromName(textFont)
-        btn.TextXAlignment=Enum.TextXAlignment.Left
-        FWNoModules.Chrome.Action(btn)
+		btn.TextXAlignment = Enum.TextXAlignment.Left
 
 		local function update()
 			btn.TextColor3 = button.Toggled
-				and Color3.fromRGB(78,173,73)
-				or Color3.fromRGB(180,180,180)
+				and Color3.fromRGB(94, 192, 114)
+				or Color3.fromRGB(183, 183, 193)
 		end
 
 		function button:SetState(state)
@@ -4938,7 +4833,7 @@ local function injectElements(mod, settingsCont, uniquePrefix)
 		lbl.BackgroundTransparency = 1
 		lbl.Text = "      " .. text
 		lbl.TextColor3 = Color3.fromRGB(150, 150, 150)
-		lbl.TextSize = 18
+		lbl.TextSize = 16
 		lbl.TextXAlignment = Enum.TextXAlignment.Left
 		lbl.FontFace = Font.fromName(textFont)
 	end
@@ -4958,8 +4853,8 @@ local function injectElements(mod, settingsCont, uniquePrefix)
 		tFrame.Size = UDim2.new(1, 0, 0, 28)
 		tFrame.BackgroundTransparency = 1
 		tFrame.Text = "      - " .. tName
-		tFrame.TextColor3 = default and Color3.fromRGB(78, 173, 73) or Color3.fromRGB(180, 180, 180)
-		tFrame.TextSize = 20
+		tFrame.TextColor3 = default and Color3.fromRGB(94, 192, 114) or Color3.fromRGB(183, 183, 193)
+		tFrame.TextSize = 18
 		tFrame.TextXAlignment = Enum.TextXAlignment.Left
 		tFrame.FontFace = Font.fromName(textFont)
 
@@ -4969,16 +4864,14 @@ local function injectElements(mod, settingsCont, uniquePrefix)
 			tFrame.Visible = state
 		end
 
-        local toggledState=default
-        local syncSwitch=FWNoModules.Chrome.Toggle(tFrame,tName,toggledState)
+		local toggledState = default
 
 		if tCallback then tCallback(toggledState) end
 
 		mod.UpdateFunctions[tName] = function(forceState)
             FWNoModules.Profiles.TouchBinding(settingID)
 			toggledState = forceState
-			tFrame.TextColor3 = toggledState and Color3.fromRGB(78, 173, 73) or Color3.fromRGB(180, 180, 180)
-            syncSwitch(toggledState)
+			tFrame.TextColor3 = toggledState and Color3.fromRGB(94, 192, 114) or Color3.fromRGB(183, 183, 193)
 			mod.Values[tName] = toggledState
 			_G.SavedConfig[settingID] = toggledState
 			saveConfigToPC()
@@ -4988,8 +4881,7 @@ local function injectElements(mod, settingsCont, uniquePrefix)
 
 		FWNoModules.Connect(tFrame.Activated, FWNoModules.Mobile.Activation(function()
 			toggledState = not toggledState
-			tFrame.TextColor3 = toggledState and Color3.fromRGB(78, 173, 73) or Color3.fromRGB(180, 180, 180)
-            syncSwitch(toggledState)
+			tFrame.TextColor3 = toggledState and Color3.fromRGB(94, 192, 114) or Color3.fromRGB(183, 183, 193)
 			mod.Values[tName] = toggledState
 
 			_G.SavedConfig[settingID] = toggledState
@@ -5053,8 +4945,8 @@ local function injectElements(mod, settingsCont, uniquePrefix)
 		lbl.Text = "      " .. sName .. ": " .. string.format(formatStr, default)
 		lbl.Size = UDim2.new(1, 0, 0.6, 0)
 		lbl.BackgroundTransparency = 1
-		lbl.TextColor3 = Color3.fromRGB(180, 180, 180)
-		lbl.TextSize = 18
+		lbl.TextColor3 = Color3.fromRGB(183, 183, 193)
+		lbl.TextSize = 16
 		lbl.TextXAlignment = Enum.TextXAlignment.Left
 		lbl.FontFace = Font.fromName(textFont)
 		lbl.ClearTextOnFocus = false
@@ -5063,7 +4955,7 @@ local function injectElements(mod, settingsCont, uniquePrefix)
 		bg.Text = ""
 		bg.Size = UDim2.new(0.85, 0, 0.15, 0)
 		bg.Position = UDim2.new(0.075, 0, 0.65, 0)
-		bg.BackgroundColor3 = Color3.fromRGB(45, 45, 45)
+		bg.BackgroundColor3 = Color3.fromRGB(33, 33, 38)
 
 		-- Safe UICorner creation
 		local bgCorner = FWNoModules.OwnInstance(Instance.new("UICorner"))
@@ -5071,14 +4963,13 @@ local function injectElements(mod, settingsCont, uniquePrefix)
 		bgCorner.Parent = bg
 
 		local fill = FWNoModules.OwnInstance(Instance.new("Frame", bg))
-		fill.BackgroundColor3 = Color3.fromRGB(78, 173, 73)
+		fill.BackgroundColor3 = Color3.fromRGB(94, 192, 114)
 		fill.Size = UDim2.new((default - min)/(max - min), 0, 1, 0)
 
 		local fillCorner = FWNoModules.OwnInstance(Instance.new("UICorner"))
 		fillCorner.CornerRadius = UDim.new(0, 4)
 		fillCorner.Parent = fill
 
-        FWNoModules.Chrome.Slider(sFrame,lbl,bg,fill)
 		mod.Values[sName] = default
 		if sCallback then pcall(function() sCallback(default) end) end
 
@@ -5176,8 +5067,8 @@ local function injectElements(mod, settingsCont, uniquePrefix)
 		lbl.Text = "      " .. txtName
 		lbl.Size = UDim2.new(0.4, 0, 1, 0)
 		lbl.BackgroundTransparency = 1
-		lbl.TextColor3 = Color3.fromRGB(180, 180, 180)
-		lbl.TextSize = 18
+		lbl.TextColor3 = Color3.fromRGB(183, 183, 193)
+		lbl.TextSize = 16
 		lbl.TextXAlignment = Enum.TextXAlignment.Left
 		lbl.FontFace = Font.fromName(textFont)
 
@@ -5190,9 +5081,7 @@ local function injectElements(mod, settingsCont, uniquePrefix)
 		box.Text = defaultText
 		box.TextScaled = true
 		box.FontFace = Font.fromName(textFont)
-        uiCorner(box,4)
-        lbl.TextSize=13;lbl.TextColor3=THEME.TextSecondary
-        FWNoModules.Chrome.Input(box)
+		uiCorner(box, 4)
 
 		mod.UpdateFunctions[txtName] = function(forceText)
             FWNoModules.Profiles.TouchBinding(settingID)
@@ -5273,13 +5162,11 @@ local function injectElements(mod, settingsCont, uniquePrefix)
 		local dBtn = FWNoModules.OwnInstance(Instance.new("TextButton", dropCont))
 		dBtn.Size = UDim2.new(1, 0, 0, 28)
 		dBtn.BackgroundTransparency = 1
-		dBtn.TextColor3 = Color3.fromRGB(180, 180, 180)
+		dBtn.TextColor3 = Color3.fromRGB(183, 183, 193)
 		dBtn.TextXAlignment = Enum.TextXAlignment.Left
-		dBtn.TextSize = 20
+		dBtn.TextSize = 18
 		dBtn.FontFace = Font.fromName(textFont)
-        dBtn.LayoutOrder=1
-        FWNoModules.Chrome.Surface(dBtn,6,.2)
-        dBtn.Size=UDim2.new(1,0,0,34);dBtn.TextSize=13;dBtn.AutoButtonColor=false
+		dBtn.LayoutOrder = 1
 
 		local optFrame = FWNoModules.OwnInstance(Instance.new("ScrollingFrame", dropCont))
 		optFrame.BackgroundTransparency = 1
@@ -5289,9 +5176,7 @@ local function injectElements(mod, settingsCont, uniquePrefix)
 		optFrame.ScrollBarThickness = 4
 		optFrame.ScrollBarImageColor3 = Color3.fromRGB(100, 100, 100)
 		optFrame.Visible = false
-        optFrame.LayoutOrder=2
-        FWNoModules.Chrome.Surface(optFrame,6,0)
-        optFrame.BackgroundColor3=THEME.PanelTop
+		optFrame.LayoutOrder = 2
 
 		local oLayout = FWNoModules.OwnInstance(Instance.new("UIListLayout", optFrame))
 		oLayout.SortOrder = Enum.SortOrder.LayoutOrder
@@ -5313,15 +5198,15 @@ local function injectElements(mod, settingsCont, uniquePrefix)
 
 				local count = #currentVal
 				if count == 0 then
-					dBtn.Text = "    " .. dName .. ": None"
+					dBtn.Text = "      - " .. dName .. ": None"
 				elseif count == 1 then
-					dBtn.Text = "    " .. dName .. ": " .. tostring(currentVal[1])
+					dBtn.Text = "      - " .. dName .. ": " .. tostring(currentVal[1])
 				else
-					dBtn.Text = "    " .. dName .. ": [" .. count .. " Selected]"
+					dBtn.Text = "      - " .. dName .. ": [" .. count .. " Selected]"
 				end
 			else
 				local val = mod.Values[dName]
-				dBtn.Text = "    " .. dName .. ": " .. (val ~= nil and tostring(val) or "None")
+				dBtn.Text = "      - " .. dName .. ": " .. (val ~= nil and tostring(val) or "None")
 			end
 		end
 
@@ -5353,7 +5238,7 @@ local function injectElements(mod, settingsCont, uniquePrefix)
 				local optKey = tostring(opt)
 
 				local row = FWNoModules.OwnInstance(Instance.new("Frame", optFrame))
-				row.Size = UDim2.new(1, 0, 0, 28)
+				row.Size = UDim2.new(1, 0, 0, 24)
 				row.BackgroundTransparency = 1
 
 				local oBtn = FWNoModules.OwnInstance(Instance.new("TextButton", row))
@@ -5361,7 +5246,7 @@ local function injectElements(mod, settingsCont, uniquePrefix)
 				oBtn.BackgroundTransparency = 1
 				oBtn.TextColor3 = Color3.fromRGB(120, 120, 120)
 				oBtn.TextXAlignment = Enum.TextXAlignment.Left
-				oBtn.TextSize = 13
+				oBtn.TextSize = 16
 				oBtn.FontFace = Font.fromName(textFont)
 
 				local favBtn = FWNoModules.OwnInstance(Instance.new("TextButton", row))
@@ -5579,9 +5464,8 @@ local function injectElements(mod, settingsCont, uniquePrefix)
         local button=FWNoModules.OwnInstance(Instance.new("TextButton",settingsCont))
         button:SetAttribute("FWSettingName",tostring(kName))
         button.Size=UDim2.new(1,0,0,36);button.BackgroundTransparency=1
-        button.TextColor3=Color3.fromRGB(180,180,180);button.TextSize=18
+        button.TextColor3=Color3.fromRGB(183, 183, 193);button.TextSize=16
         button.TextXAlignment=Enum.TextXAlignment.Left;button.FontFace=Font.fromName(textFont)
-        FWNoModules.Chrome.Action(button)
         local function label()button.Text="      - "..kName..": ["..bindings.Format(current).."]"end
         local function set(value)
             current=bindings.Value(value);_G.SavedConfig[settingID]=current or FWNoModules.Profiles.Nil
@@ -5633,8 +5517,8 @@ local function injectElements(mod, settingsCont, uniquePrefix)
 		lbl.Text = "      " .. cName
 		lbl.Size = UDim2.new(0.5, 0, 1, 0)
 		lbl.BackgroundTransparency = 1
-		lbl.TextColor3 = Color3.fromRGB(180, 180, 180)
-		lbl.TextSize = 18
+		lbl.TextColor3 = Color3.fromRGB(183, 183, 193)
+		lbl.TextSize = 16
 		lbl.TextXAlignment = Enum.TextXAlignment.Left
 		lbl.FontFace = Font.fromName(textFont)
 
@@ -5673,8 +5557,6 @@ local function injectElements(mod, settingsCont, uniquePrefix)
 		btnStroke.Color = Color3.fromRGB(200, 200, 200)
 		btnStroke.Thickness = 1
 
-        lbl.TextSize=13;lbl.TextColor3=THEME.TextSecondary
-        FWNoModules.Chrome.Input(rSlider);FWNoModules.Chrome.Input(gSlider);FWNoModules.Chrome.Input(bSlider)
 		local wheelPopup, wheelImage, wheelPin, closeWheel
 		local stopWheelDrag
 
@@ -5956,7 +5838,7 @@ local mainFrame = FWNoModules.OwnInstance(Instance.new("Frame", mainScreenUI))
 mainFrame.Name = "mainFrame"
 mainFrame.Size = UDim2.new(0.12, 0, 0.55, 0)
 mainFrame.Position = UDim2.new(0.1, 0, 0.1, 0)
-mainFrame.BackgroundColor3 = Color3.fromRGB(26, 26, 26)
+mainFrame.BackgroundColor3 = Color3.fromRGB(9, 9, 10)
 mainFrame.BorderSizePixel = 0
 uiCorner(mainFrame, 8)
 makeDraggable(mainFrame)
@@ -5973,24 +5855,21 @@ glow.Position = UDim2.new(0, -15, 0, -15)
 glow.ZIndex = 0
 
 local uiStroke = FWNoModules.OwnInstance(Instance.new("UIStroke", mainFrame))
-uiStroke.Thickness = 3
-uiStroke.Color = Color3.fromRGB(66, 66, 66)
-uiStroke.Transparency=.4
-uiStroke.Thickness=1;uiStroke.Color=THEME.Border
-FWNoModules.Chrome.Window(mainFrame)
+uiStroke.Thickness = 1
+uiStroke.Color = Color3.fromRGB(44, 44, 49)
+uiStroke.Transparency = 0.45
 
 local titleFrame = FWNoModules.OwnInstance(Instance.new("Frame", mainFrame))
 titleFrame.Size = UDim2.new(1, 0, 0, 35)
-titleFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+titleFrame.BackgroundColor3 = Color3.fromRGB(5, 5, 6)
 titleFrame.BorderSizePixel = 0
 titleFrame.ZIndex = 3
-uiCorner(titleFrame,8)
-FWNoModules.Chrome.Header(titleFrame)
+uiCorner(titleFrame, 8)
 
 local titleBottomHider = FWNoModules.OwnInstance(Instance.new("Frame", titleFrame))
 titleBottomHider.Size = UDim2.new(1, 0, 0, 8)
 titleBottomHider.Position = UDim2.new(0, 0, 1, -8)
-titleBottomHider.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+titleBottomHider.BackgroundColor3 = Color3.fromRGB(5, 5, 6)
 titleBottomHider.BorderSizePixel = 0
 titleBottomHider.ZIndex = 3
 
@@ -6003,24 +5882,15 @@ featherImage.Image = "rbxassetid://93633665863756"
 featherImage.ZIndex = 3
 
 local title = FWNoModules.OwnInstance(Instance.new("TextLabel", titleFrame))
-title.Text="FEATHERWARE"
+title.Text = "FW"
 title.BackgroundTransparency = 1
 title.Size = UDim2.new(1, -70, 1, 0)
 title.Position = UDim2.new(0, 40, 0, 0)
 title.TextColor3 = Color3.new(1, 1, 1)
 title.FontFace = Font.fromName(textFont)
-title.TextSize=14
+title.TextSize = 20
 title.TextXAlignment = Enum.TextXAlignment.Left
-title.ZIndex=3
--- A quiet subtitle gives the main window a distinct identity.
-title.Size=UDim2.new(1,-78,0,17);title.Position=UDim2.new(0,40,0,4)
-do
-    local sub=FWNoModules.OwnInstance(Instance.new("TextLabel",titleFrame))
-    sub.Name="FWBrandCaption";sub.Text="CONTROL CENTER";sub.BackgroundTransparency=1
-    sub.Size=UDim2.new(1,-78,0,10);sub.Position=UDim2.new(0,40,0,21)
-    sub.TextSize=8;sub.Font=Enum.Font.GothamBold;sub.TextColor3=THEME.TextDim
-    sub.TextXAlignment=Enum.TextXAlignment.Left;sub.ZIndex=4;sub.Active=false
-end
+title.ZIndex = 3
 
 local settingsImage = FWNoModules.OwnInstance(Instance.new("ImageButton", titleFrame))
 settingsImage.BackgroundTransparency = 1
@@ -6028,7 +5898,7 @@ settingsImage.Size = UDim2.new(0, 18, 0, 18)
 settingsImage.Position = UDim2.new(1, -12, 0.5, 0)
 settingsImage.AnchorPoint = Vector2.new(1, 0.5)
 settingsImage.Image = "rbxassetid://120575276332005"
-settingsImage.ImageColor3 = Color3.fromRGB(130, 130, 130)
+settingsImage.ImageColor3 = Color3.fromRGB(148, 148, 160)
 settingsImage.ZIndex = 3
 applyHoverEffect(settingsImage)
 
@@ -6040,31 +5910,26 @@ mainScroll.ScrollBarThickness = 0
 mainScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
 mainScroll.ZIndex = 1
 local mainLayout = FWNoModules.OwnInstance(Instance.new("UIListLayout", mainScroll))
-mainLayout.Padding=UDim.new(0,7)
-mainLayout.HorizontalAlignment=Enum.HorizontalAlignment.Center
-FWNoModules.Chrome.Section(mainScroll,"Collections",0)
+mainLayout.Padding = UDim.new(0, 2)
 mainLayout.SortOrder = Enum.SortOrder.LayoutOrder
 
 local overlayFrame = FWNoModules.OwnInstance(Instance.new("Frame", mainFrame))
 overlayFrame.Size = UDim2.new(1, 0, 1, -35)
 overlayFrame.Position = UDim2.new(0, 0, 0, 35)
-overlayFrame.BackgroundColor3=THEME.Panel
+overlayFrame.BackgroundColor3 = Color3.fromRGB(9, 9, 10)
 overlayFrame.BorderSizePixel = 0
 overlayFrame.Visible = false
 overlayFrame.ZIndex = 4
 
 local closeOverlayBtn = FWNoModules.OwnInstance(Instance.new("TextButton", overlayFrame))
 closeOverlayBtn.Size = UDim2.new(1, 0, 0, 30)
-closeOverlayBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+closeOverlayBtn.BackgroundColor3 = Color3.fromRGB(28, 17, 20)
 closeOverlayBtn.Text = "Close Settings [X]"
 closeOverlayBtn.TextColor3 = Color3.new(1, 1, 1)
 closeOverlayBtn.FontFace = Font.fromName(textFont)
-closeOverlayBtn.TextSize = 18
+closeOverlayBtn.TextSize = 16
 closeOverlayBtn.ZIndex = 5
-closeOverlayBtn.BorderSizePixel=0
-FWNoModules.Chrome.Action(closeOverlayBtn)
-closeOverlayBtn.Text="‹   Back to collections";closeOverlayBtn.TextXAlignment=Enum.TextXAlignment.Left
-closeOverlayBtn.BackgroundColor3=THEME.Card;closeOverlayBtn.TextColor3=THEME.TextSecondary
+closeOverlayBtn.BorderSizePixel = 0
 
 local overlayScroll = FWNoModules.OwnInstance(Instance.new("ScrollingFrame", overlayFrame))
 overlayScroll.Size = UDim2.new(1, 0, 1, -35)
@@ -6106,7 +5971,7 @@ function NotificationSystem.Notify(title, text, duration)
 	local RIGHT_MARGIN = 28 
 	local TOP_MARGIN   = 16
 	local GAP          = 10
-	local accent       = cfg.AccentColor or Color3.fromRGB(78, 173, 73)
+	local accent       = cfg.AccentColor or Color3.fromRGB(94, 192, 114)
 	local barColor     = Color3.fromRGB(255, 255, 255) 
 
 	local SLIDE_OUT = TweenInfo.new(0.40, Enum.EasingStyle.Quint, Enum.EasingDirection.In)
@@ -6146,7 +6011,7 @@ function NotificationSystem.Notify(title, text, duration)
 	local gradient = FWNoModules.OwnInstance(Instance.new("UIGradient", frame))
 	gradient.Rotation = 90
 	gradient.Color = ColorSequence.new(
-		Color3.fromRGB(34, 34, 40),
+		Color3.fromRGB(19, 19, 23),
 		Color3.fromRGB(19, 19, 23)
 	)
 
@@ -6517,7 +6382,7 @@ do
         control.BorderSizePixel = 0
         control.Text = text
         control.Font = Enum.Font.Gotham
-        control.TextSize = 18
+        control.TextSize = 16
         control.TextColor3 = Color3.fromRGB(160, 160, 160)
         control.Size = UDim2.new(0, width, 0, 32)
         control.Position = UDim2.new(1, -right, 0, 0)
@@ -6601,7 +6466,7 @@ do
             currentlyDragging = handle
             dragRender = FWNoModules.TrackFrameConnection(G.Services.RunService.RenderStepped:Connect(updateDrag))
             group.Scroll.ScrollingEnabled = false
-            handle.TextColor3 = Color3.fromRGB(78, 173, 73)
+            handle.TextColor3 = Color3.fromRGB(94, 192, 114)
         end)
         return handle
     end
@@ -6649,7 +6514,7 @@ do
             local objects={drag.Parent}
             for _,object in ipairs(drag.Parent:GetDescendants())do objects[#objects+1]=object end
             for _,object in ipairs(objects)do
-                if (object:IsA("TextLabel")or object:IsA("TextButton"))and(object.TextTransparency or 0)<1 then drag.Faded[object]=object.TextTransparency;object.TextTransparency=.65 end
+                if object:IsA("TextLabel")or object:IsA("TextButton")then drag.Faded[object]=object.TextTransparency;object.TextTransparency=0.65 end
             end
             for _,object in ipairs(drag.Ghost:GetDescendants())do if object:IsA("GuiObject")then object.ZIndex=10001;object.Active=false end end
             drag.Parent.BackgroundTransparency=0.8
@@ -6727,9 +6592,7 @@ do
     searchBox.PlaceholderColor3 = Color3.fromRGB(150, 150, 150)
     searchBox.TextXAlignment = Enum.TextXAlignment.Left
     searchBox.ZIndex = 3
-    uiCorner(searchBox,6)
-    FWNoModules.Chrome.Input(searchBox)
-    searchBox.PlaceholderText="Search features & settings";searchBox.Size=UDim2.new(1,-16,0,34)
+    uiCorner(searchBox, 6)
     local searchPadding = FWNoModules.OwnInstance(Instance.new("UIPadding", searchBox))
     searchPadding.PaddingLeft = UDim.new(0, 8)
     searchPadding.PaddingRight = UDim.new(0, 30)
@@ -6765,15 +6628,14 @@ do
 
     function addons.RefreshEntry(entry)
         local active = entry.Mod and entry.Mod.Toggled
-        local colour=active and Color3.fromRGB(78,173,73)or Color3.new(1,1,1)
-        FWNoModules.Chrome.State(entry.Button,active)
+        FWNoModules.RecordButtonState(entry,active)
+        local colour = active and Color3.fromRGB(94, 192, 114) or Color3.new(1, 1, 1)
         if entry.Star then
             entry.Star.Text = favourites[entry.ID] and "★" or "☆"
             entry.Star.TextColor3 = favourites[entry.ID] and Color3.fromRGB(255, 204, 80) or Color3.fromRGB(160, 160, 160)
         end
-        for _,proxy in ipairs(entry.Proxies or{})do
-            FWNoModules.Chrome.State(proxy.Head,active)
-            proxy.Label.TextColor3=colour
+        for _, proxy in ipairs(entry.Proxies or {}) do
+            proxy.Label.TextColor3 = colour
             if proxy.Star then
                 proxy.Star.Text = favourites[entry.ID] and "★" or "☆"
                 proxy.Star.TextColor3 = favourites[entry.ID] and Color3.fromRGB(255, 204, 80) or Color3.fromRGB(160, 160, 160)
@@ -6851,7 +6713,7 @@ do
         head:SetAttribute("FW_TooltipAttached",nil)
         head.Parent = row
         FWNoModules.RegisterTooltip(entry,head)
-        FWNoModules.Chrome.ModuleRow(head)
+        head.BackgroundTransparency = 1
         local oldHandle = head:FindFirstChild("ReorderHandle")
         if oldHandle then
             if favourite then oldHandle:Destroy() else oldHandle.Active = false end
@@ -6864,7 +6726,7 @@ do
         local star = head:FindFirstChild("FavouriteStar")
         local bindLabel = head:FindFirstChild("Hotkey")
         local closet = content:FindFirstChild("ClosetBtn")
-        local proxy={Frame=row,Head=head,Label=label,Arrow=arrow,Star=star}
+        local proxy = {Frame = row, Label = label, Arrow = arrow, Star = star}
         table.insert(entry.Proxies, proxy)
         connect(head.Activated, FWNoModules.Mobile.Activation(function() entry.Activate() end))
         connect(arrow.Activated, FWNoModules.Mobile.Activation(function()
@@ -6889,12 +6751,12 @@ do
         connect(content:GetPropertyChangedSignal("AbsoluteSize"), updateLayout)
         task.defer(function() if not dead and row.Parent then updateLayout() end end)
         connect(head.MouseEnter, function()
-            tween(head, {BackgroundTransparency = .02})
+            tween(head, {BackgroundTransparency = 0.2})
             local distance = math.max(0, nameScroll.CanvasSize.X.Offset - nameScroll.AbsoluteSize.X)
             if distance > 0 then tween(nameScroll, {CanvasPosition = Vector2.new(distance + 10, 0)}, 2) end
         end)
         connect(head.MouseLeave, function()
-            tween(head, {BackgroundTransparency = .15})
+            tween(head, {BackgroundTransparency = 1})
             tween(nameScroll, {CanvasPosition = Vector2.zero}, 0.2)
         end)
         if favourite then
@@ -6926,31 +6788,29 @@ do
         local head = FWNoModules.OwnInstance(Instance.new("TextButton", row))
         head.Size = UDim2.new(1, 0, 0, 32)
         head.Text = ""
-        head.BackgroundColor3 = Color3.fromRGB(39, 39, 39)
+        head.BackgroundColor3 = Color3.fromRGB(23, 23, 26)
         head.BackgroundTransparency = 1
         head.BorderSizePixel = 0
-        head.LayoutOrder=1
-        head.Size=UDim2.new(1,0,0,38)
-        FWNoModules.Chrome.ModuleRow(head)
+        head.LayoutOrder = 1
         local label = FWNoModules.OwnInstance(Instance.new("TextLabel", head))
         label.Position = UDim2.new(0, 24, 0, 0)
         label.Size = UDim2.new(1, -85, 1, 0)
         label.Text = entry.Name
         label.TextColor3 = Color3.new(1, 1, 1)
         label.FontFace = Font.fromName(textFont)
-        label.TextSize=14
+        label.TextSize = 20
         label.TextXAlignment = Enum.TextXAlignment.Left
         label.TextTruncate = Enum.TextTruncate.AtEnd
         label.BackgroundTransparency = 1
-        connect(head.MouseEnter, function() tween(head, {BackgroundTransparency = .02}) end)
-        connect(head.MouseLeave, function() tween(head, {BackgroundTransparency = .15}) end)
+        connect(head.MouseEnter, function() tween(head, {BackgroundTransparency = 0.2}) end)
+        connect(head.MouseLeave, function() tween(head, {BackgroundTransparency = 1}) end)
         local arrow = button(head, ">", 30, 30)
         local star
         if entry.Mod then
             star = button(head, "☆", 25, 54)
             connect(star.Activated, FWNoModules.Mobile.Activation(function() addons.ToggleFavourite(entry) end))
         end
-        local proxy={Frame=row,Head=head,Label=label,Arrow=arrow,Star=star}
+        local proxy = {Frame = row, Label = label, Arrow = arrow, Star = star}
         table.insert(entry.Proxies, proxy)
         connect(head.Activated, FWNoModules.Mobile.Activation(function()
             if entry.Activate then entry.Activate() else entry.Open(addons.Query()) end
@@ -6993,10 +6853,7 @@ do
         end
         emptyResults.Visible = count == 0
         updateSearchVisibility()
-        if addons.FavouriteEmpty then addons.FavouriteEmpty.Visible=favouriteCount==0 end
-        local favouriteButton=addons.FavouriteCategory and addons.FavouriteCategory.Button
-        local favouriteBadge=favouriteButton and favouriteButton:FindFirstChild("FWCategoryCount")
-        if favouriteBadge then favouriteBadge.Text=string.format("%02d",favouriteCount)end
+        if addons.FavouriteEmpty then addons.FavouriteEmpty.Visible = favouriteCount == 0 end
     end
 
     function addons.QueueRefresh()
@@ -7071,6 +6928,7 @@ do
         }
         table.insert(addons.Modules, entry)
         mod.MenuEntry = entry
+        if FWNoModules.Runtime.activityWebhook then FWNoModules.Runtime.activityWebhook.Baseline(entry)end
         FWNoModules.RegisterTooltip(entry,btn)
         local star = button(btn, "☆", 34, 154)
         star.Name = "FavouriteStar"
@@ -7079,8 +6937,6 @@ do
         local row = {Frame = container, ID = entry.ID, Sequence = #record.Group.Rows + 1}
         table.insert(record.Group.Rows, row)
         addons.Order(record.Group)
-        local count=record.Button:FindFirstChild("FWCategoryCount")
-        if count then count.Text=string.format("%02d",#record.Group.Rows)end
         addons.DragHandle(btn, row, record.Group, true)
         connect(label:GetPropertyChangedSignal("TextColor3"), function() addons.RefreshEntry(entry) end)
         connect(settings.ChildAdded, addons.QueueRefresh)
@@ -7117,20 +6973,19 @@ function FW:CreateCategory(name)
 	catBtn.Name = name
 	catBtn.Text = "  " .. name
 	catBtn.Size = UDim2.new(1, 0, 0, 32)
-	catBtn.BackgroundColor3 = Color3.fromRGB(39, 39, 39)
+	catBtn.BackgroundColor3 = Color3.fromRGB(23, 23, 26)
 	catBtn.BackgroundTransparency = 1
 	catBtn.TextColor3 = Color3.new(1, 1, 1)
 	catBtn.FontFace = Font.fromName(textFont)
-	catBtn.TextSize = 24
+	catBtn.TextSize = 21
 	catBtn.TextXAlignment = Enum.TextXAlignment.Left
 	catBtn.BorderSizePixel = 0
-    catBtn.LayoutOrder=lastSort
-    FWNoModules.Chrome.CategoryRow(catBtn,name)
+	catBtn.LayoutOrder = lastSort
 
 	lastSort += 1
 
-	FWNoModules.Connect(catBtn.MouseEnter, function() tween(catBtn, {BackgroundTransparency = 0.02}) end)
-	FWNoModules.Connect(catBtn.MouseLeave, function() tween(catBtn, {BackgroundTransparency = 0.15}) end)
+	FWNoModules.Connect(catBtn.MouseEnter, function() tween(catBtn, {BackgroundTransparency = 0.2}) end)
+	FWNoModules.Connect(catBtn.MouseLeave, function() tween(catBtn, {BackgroundTransparency = 1}) end)
 
 	local savedVisibility = _G.SavedConfig[catVisID] or false
 
@@ -7145,30 +7000,28 @@ function FW:CreateCategory(name)
 		frame.Position = UDim2.new(0.25, 0, 0.1, 0)
 	end
 
-	frame.BackgroundColor3 = Color3.fromRGB(26, 26, 26)
+	frame.BackgroundColor3 = Color3.fromRGB(9, 9, 10)
 	frame.BorderSizePixel = 0
 	frame.Visible = savedVisibility
-	catBtn.TextColor3 = savedVisibility and Color3.fromRGB(78, 173, 73) or Color3.new(1, 1, 1)
+	catBtn.TextColor3 = savedVisibility and Color3.fromRGB(94, 192, 114) or Color3.new(1, 1, 1)
 
-    uiCorner(frame,8)
-    makeDraggable(frame)
+	uiCorner(frame, 8)
+	makeDraggable(frame)
 
 	FWNoModules.OwnInstance(glow:Clone()).Parent = frame
-	FWNoModules.OwnInstance(uiStroke:Clone()).Parent=frame
-    FWNoModules.Chrome.Window(frame)
+	FWNoModules.OwnInstance(uiStroke:Clone()).Parent = frame
 
 	local fTitleFrame = FWNoModules.OwnInstance(titleFrame:Clone())
 	fTitleFrame.Parent = frame
 	fTitleFrame:ClearAllChildren()
-    uiCorner(fTitleFrame,8)
-    FWNoModules.Chrome.Header(fTitleFrame)
+	uiCorner(fTitleFrame, 8)
 
 	local fTitleBottomHider = FWNoModules.OwnInstance(titleBottomHider:Clone())
 	fTitleBottomHider.Parent = fTitleFrame
 
 	local fTitle = FWNoModules.OwnInstance(title:Clone())
 	fTitle.Parent = fTitleFrame
-    fTitle.Text=name;fTitle.TextSize=14
+	fTitle.Text = name
 	fTitle.Position = UDim2.new(0, 15, 0, 0)
 	fTitle.Size = UDim2.new(1, -15, 1, 0)
 
@@ -7179,13 +7032,11 @@ function FW:CreateCategory(name)
 	fScroll.ScrollBarThickness = 0
 	fScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
 	local fLayout = FWNoModules.OwnInstance(Instance.new("UIListLayout", fScroll))
-	fLayout.Padding=UDim.new(0,5)
-    fLayout.HorizontalAlignment=Enum.HorizontalAlignment.Center
-    FWNoModules.Chrome.Section(fScroll,name=="Favourites"and"Saved features"or"Features",-1)
+	fLayout.Padding = UDim.new(0, 2)
 
 	FWNoModules.Connect(catBtn.Activated, FWNoModules.Mobile.Activation(function()
 		frame.Visible = not frame.Visible
-		catBtn.TextColor3 = frame.Visible and Color3.fromRGB(78, 173, 73) or Color3.new(1, 1, 1)
+		catBtn.TextColor3 = frame.Visible and Color3.fromRGB(94, 192, 114) or Color3.new(1, 1, 1)
 
 		_G.SavedConfig[catVisID] = frame.Visible
 		saveConfigToPC()
@@ -7219,7 +7070,7 @@ function FW:CreateCategory(name)
 		table.insert(_G.__FW_ALL_MODULES, mod)
 
 		local container = FWNoModules.OwnInstance(Instance.new("Frame", fScroll))
-		container.Size=UDim2.new(1,-16,0,38)
+		container.Size = UDim2.new(1, 0, 0, 32)
 		container.BackgroundTransparency = 1
 		container.AutomaticSize = Enum.AutomaticSize.Y
 		local cLayout = FWNoModules.OwnInstance(Instance.new("UIListLayout", container))
@@ -7228,11 +7079,10 @@ function FW:CreateCategory(name)
 		local btn = FWNoModules.OwnInstance(Instance.new("TextButton", container))
 		btn.Name = btnName
 		btn.Text = "" 
-		btn.Size=UDim2.new(1,0,0,38)
-		btn.BackgroundColor3 = Color3.fromRGB(39, 39, 39)
+		btn.Size = UDim2.new(1, 0, 0, 32)
+		btn.BackgroundColor3 = Color3.fromRGB(23, 23, 26)
 		btn.BackgroundTransparency = 1
-        btn.LayoutOrder=1
-        FWNoModules.Chrome.ModuleRow(btn)
+		btn.LayoutOrder = 1
 
 		FWNoModules.SetLoop(string.lower(btnName), startingToggleState)
 
@@ -7271,9 +7121,9 @@ function FW:CreateCategory(name)
 		nameLabel.AutomaticSize = Enum.AutomaticSize.X
 		nameLabel.BackgroundTransparency = 1
 		nameLabel.TextYAlignment = Enum.TextYAlignment.Center 
-		nameLabel.TextColor3 = startingToggleState and Color3.fromRGB(78, 173, 73) or Color3.new(1, 1, 1)
+		nameLabel.TextColor3 = startingToggleState and Color3.fromRGB(94, 192, 114) or Color3.new(1, 1, 1)
 		nameLabel.FontFace = Font.fromName(textFont)
-		nameLabel.TextSize=14
+		nameLabel.TextSize = 16
 
 		local closetDecision = ClosetButton == true
 		local closetBtn
@@ -7283,7 +7133,7 @@ function FW:CreateCategory(name)
 			closetBtn.Parent = leftContainer
 			closetBtn.Name = "ClosetBtn"
 			closetBtn.Size = UDim2.new(0, 52, 0, 18)
-			closetBtn.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
+			closetBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 31)
 			closetBtn.TextColor3 = Color3.fromRGB(220, 220, 220)
 			closetBtn.Text = "CLOSET"
 			closetBtn.FontFace = Font.fromName(textFont)
@@ -7326,7 +7176,7 @@ function FW:CreateCategory(name)
         end
         FWNoModules.Connect(btn.MouseEnter,function()
             stopHover();isHovering=true
-            tween(btn,{BackgroundTransparency=.02})
+            tween(btn,{BackgroundTransparency=0.2})
             if nameScroll.CanvasSize.X.Offset>nameScroll.AbsoluteSize.X then
                 hoverThread=task.spawn(function()
                     while isHovering and frame.Visible and mainScreenUI.Enabled do
@@ -7343,7 +7193,7 @@ function FW:CreateCategory(name)
         end)
         FWNoModules.Connect(btn.MouseLeave,function()
             stopHover()
-            tween(btn,{BackgroundTransparency=.15})
+            tween(btn,{BackgroundTransparency=1})
             tween(nameScroll,{CanvasPosition=Vector2.zero},.2)
         end)
         FWNoModules.Connect(btn.Destroying,stopHover)
@@ -7352,7 +7202,8 @@ function FW:CreateCategory(name)
             FWNoModules.Profiles.TouchBinding(toggleID)
 			if mainScreenUI and mainScreenUI:GetAttribute("Running") then
 				mod.Toggled = state
-				nameLabel.TextColor3 = state and Color3.fromRGB(78, 173, 73) or Color3.new(1, 1, 1)
+                FWNoModules.RecordButtonState(mod.MenuEntry,state)
+				nameLabel.TextColor3 = state and Color3.fromRGB(94, 192, 114) or Color3.new(1, 1, 1)
 				FWNoModules.SetLoop(string.lower(btnName), state)
 
 				-- INSTANTLY UPDATE MODULE LIST (Event-Driven)
@@ -7393,11 +7244,10 @@ function FW:CreateCategory(name)
 		arrow.RichText = true
 		arrow.Size = UDim2.new(0, 30, 1, 0)
 		arrow.Position = UDim2.new(1, -30, 0, 0)
-        arrow.BackgroundTransparency=1
-        arrow.Text="›";arrow.RichText=false
-		arrow.TextColor3 = Color3.fromRGB(130, 130, 130)
+		arrow.BackgroundTransparency = 1
+		arrow.TextColor3 = Color3.fromRGB(148, 148, 160)
 		arrow.FontFace = Font.fromName(textFont)
-		arrow.TextSize = 20
+		arrow.TextSize = 18
 
         if allowHotkey then
             local bindings=FWNoModules.Bindings
@@ -7405,9 +7255,7 @@ function FW:CreateCategory(name)
             bindLabel.Name="Hotkey";mod.MenuBindLabel=bindLabel
             bindLabel.Size=UDim2.new(0,70,1,0);bindLabel.Position=UDim2.new(1,-110,0,0)
             bindLabel.BackgroundTransparency=1;bindLabel.TextColor3=Color3.fromRGB(120,120,120)
-            bindLabel.FontFace=Font.fromName(textFont);bindLabel.TextSize=11;bindLabel.TextTruncate=Enum.TextTruncate.AtEnd;bindLabel.TextScaled=false
-            bindLabel.Size=UDim2.new(0,70,0,22);bindLabel.Position=UDim2.new(1,-110,.5,-11)
-            FWNoModules.Chrome.Chip(bindLabel)
+            bindLabel.FontFace=Font.fromName(textFont);bindLabel.TextSize=12;bindLabel.TextTruncate=Enum.TextTruncate.AtEnd;bindLabel.TextScaled=true
             local bindTextSize=FWNoModules.OwnInstance(Instance.new("UITextSizeConstraint",bindLabel))
             bindTextSize.MinTextSize=8;bindTextSize.MaxTextSize=12
             local function label()
@@ -7446,8 +7294,7 @@ function FW:CreateCategory(name)
 		settingsCont.AutomaticSize = Enum.AutomaticSize.Y
 		settingsCont.LayoutOrder = 2
 		local sLayout = FWNoModules.OwnInstance(Instance.new("UIListLayout", settingsCont))
-		sLayout.SortOrder=Enum.SortOrder.LayoutOrder
-        sLayout.Padding=UDim.new(0,5)
+		sLayout.SortOrder = Enum.SortOrder.LayoutOrder
 
 		FWNoModules.Connect(btn.Activated, FWNoModules.Mobile.Activation(function()
 			if _G.__FW_NO_TOGGLE and _G.__FW_NO_TOGGLE[btnName] then return end
@@ -7485,7 +7332,8 @@ function FW:CreateCategory(name)
         function mod:SetProfileState(state)
             local wasEnabled=self.Toggled
             self.Toggled=state==true
-            nameLabel.TextColor3=self.Toggled and Color3.fromRGB(78,173,73)or Color3.new(1,1,1)
+            FWNoModules.RecordButtonState(self.MenuEntry,self.Toggled)
+            nameLabel.TextColor3=self.Toggled and Color3.fromRGB(94, 192, 114)or Color3.new(1,1,1)
             FWNoModules.SetLoop(string.lower(btnName),self.Toggled)
             _G.SavedConfig[toggleID]=self.Toggled
             if wasEnabled==self.Toggled and not self.ProfilePending then return end
@@ -7508,6 +7356,7 @@ function FW:CreateCategory(name)
 				if not (mainScreenUI and mainScreenUI:GetAttribute("Running")) then return end
 				if mod.Toggled == false then return end
 				mod.Toggled = false
+                FWNoModules.RecordButtonState(mod.MenuEntry,false)
 				nameLabel.TextColor3 = Color3.new(1, 1, 1)
 				FWNoModules.SetLoop(string.lower(btnName), false)
 
@@ -7544,7 +7393,7 @@ function FW:CreateCategory(name)
 	end
 
     FWNoModules.Profiles.Register(catVisID,function()return frame.Visible end,function(v)
-        frame.Visible=v==true;catBtn.TextColor3=frame.Visible and Color3.fromRGB(78,173,73)or Color3.new(1,1,1)
+        frame.Visible=v==true;catBtn.TextColor3=frame.Visible and Color3.fromRGB(94, 192, 114)or Color3.new(1,1,1)
     end,nil,"custom")
     FWNoModules.Profiles.Register(catPosID,function()local p=frame.Position;return {XS=p.X.Scale,XO=p.X.Offset,YS=p.Y.Scale,YO=p.Y.Offset}end,function(v)
         if v then frame.Position=UDim2.new(v.XS,v.XO,v.YS,v.YO)end
@@ -10893,98 +10742,205 @@ do
         if type(multiplier)=="number"and multiplier==multiplier then return math.clamp(2-multiplier,.05,2)end
         return 1
     end
-    local tickSize=1/60
-    local drift=.004
+    -- High-hitreg phase and transit feedback adapted from the supplied script.
+    local config={
+        Window=8,FloorWindow=32,ExcessCap=.25,FloorSlack=.01,HoldCap=.18,
+        OutlierSamples=4,OutlierGap=.1,LockTick=1/60,LockDrift=.004,
+        LockNudge=.0005,LockPhase=.0085,LockEdge=.0035,LockFloor=.25,
+        LockGhost=.3,LockPing=.2,
+    }
+    ref.HighConfig=config
     local function finite(n)return type(n)=="number"and n==n and math.abs(n)<math.huge end
+    local function trim(list,maximum)while #list>maximum do table.remove(list,1)end end
     function ref.New()
-        local sync={pending={},confirmed={},space=17*tickSize+drift,deadline=nil,stamp=0,search=true,frame=tickSize}
-        function sync:Reset(target,weapon)
-            self.target=target;self.weapon=weapon
-            table.clear(self.pending)
-            self.deadline=nil;self.lastSent=nil;self.stamp=0;self.offset=nil;self.search=true
-            self.space=17*tickSize+drift;self.lastMatched=nil;self.locked=false
+        local sync={pending={},ghosts={},lockSends={},confirmed={},samples={},recent={},
+            targetStamps=setmetatable({},{__mode="k"}),space=17*config.LockTick+config.LockDrift,
+            stamp=0,search=true,frame=1/60,hitDeadline=0,ghostDelay=0,ghostHold=0,
+            ghostStep=0,ghostCount=0,ghostWindow=0,outliers=0}
+        function sync:Lifetime(ping)
+            return math.max(2,(ping or self.ping or 0)*2+.3,(self.confirmMin or 0)+(self.spread or 0)+.5)
+        end
+        function sync:ResetPhase()
+            self.deadline=nil;self.stamp=0;self.offset=nil;self.search=true
+            self.space=17*config.LockTick+config.LockDrift
+            table.clear(self.lockSends)
         end
         function sync:Plan(now,serverNow,target,weapon,cooldown,rate,interval,gap,options)
-            if target~=self.target or weapon~=self.weapon then self:Reset(target,weapon)end
-            local ping=options.ping or math.huge
-            local stamp=options.stamp
+            self.target=target;self.weapon=weapon;self.locked=false;self.precise=false
+            self.ping=finite(options.ping)and math.max(options.ping,0)or math.huge
             local speed=weapon=="frosty_hammer"and .3 or cooldown
-            self.locked=false
-            if not options.enabled or options.respect or not finite(speed)or speed<=0 then return interval,gap,nil end
-            local budget=options.budget or 0
-            local fury=options.fury or 1
-            local spacing,scale,referenceGap,attackCooldown,stock=ref.Calculate(speed,fury,true,budget)
-            interval=math.max(interval,spacing)
-            gap=math.max(gap,referenceGap)
-            local manualEarliest
-            local controllerLast=options.controllerLast
-            if finite(controllerLast)and controllerLast~=self.controllerStamp then
-                manualEarliest=now+math.max(controllerLast+attackCooldown-serverNow,0)
+            if not options.enabled or options.respect or not finite(speed)or speed<=0 then
+                self:ResetPhase();self.mode="Configured cooldown"
+                return interval,gap,nil
             end
-            -- The reference spins until its deadline. At low FPS, keep the
-            -- normal spacing instead of blocking rendering or sending short gaps.
-            if stock and fury==1 and rate>=35 and options.confirmations and finite(stamp)and ping<.2 and self.frame<=1/45 then
-                self.locked=true
-                if not self.deadline and self.lastSent then self.deadline=self.lastSent+self.space end
-                local latest=self.pending[#self.pending]
-                if latest and not latest.done and now-latest.monotonic>.25+self.frame*2 then
+            local fury=options.fury or 1
+            local budget=options.budget or .2
+            local high=rate>=35
+            local spacing,scale,referenceGap,attackCooldown,stock=ref.Calculate(speed,fury,high,budget)
+            local frame=math.clamp(self.frame or 1/60,1/500,1/15)
+            local band=(high and 10/34 or 10/33)*scale
+            local bandFloor=math.max(high and 10/35 or 10/34,ref.HighSpacing)*scale
+            local frames=math.floor(band/frame)
+            if stock and math.ceil(spacing/frame)*frame>band and frames*frame>=bandFloor then
+                spacing=math.max(frames*frame-frame*.5,ref.GapFloor*scale)
+            end
+            if not high then spacing=math.max(spacing,10/math.max(rate,1))end
+            local lifetime=self:Lifetime()
+            local ghosted=false
+            while self.pending[1]and now-self.pending[1].monotonic>lifetime do
+                table.remove(self.pending,1)
+            end
+            while self.ghosts[1]and now>self.ghosts[1]do
+                table.remove(self.ghosts,1);ghosted=true
+            end
+            if ghosted then
+                self.ghostCount=(now<self.ghostWindow and self.ghostCount or 0)+1
+                self.ghostWindow=now+5
+                if self.ghostCount>1 and now>self.ghostStep then
+                    self.ghostStep=now+1;self.ghostHold=now+2
+                    self.ghostDelay=math.min(self.ghostDelay+.001,math.max(10/34-ref.HighSpacing,0))
+                end
+            elseif self.ghostDelay>0 and now>self.ghostHold then
+                self.ghostHold=now+2;self.ghostDelay=math.max(self.ghostDelay-.001,0)
+            end
+            local gameCooldown=finite(options.controllerLast)and math.max(options.controllerLast+attackCooldown-serverNow,0)or 0
+            interval=math.max(budget,spacing+self.ghostDelay,gameCooldown)
+            gap=stock and high and math.max(referenceGap+self.ghostDelay,budget)or referenceGap
+            local last=self.lastSent or -math.huge
+            local deadline=math.max((self.swingCooldown or now-interval)+interval,last+gap,now+gameCooldown)
+            local tracked=finite(options.stamp)
+            if tracked then deadline=math.max(deadline,math.min(self.hitDeadline,last+interval+config.HoldCap))end
+            self.locked=stock and high and self.ping<config.LockPing
+            if self.locked then
+                local latest=self.lockSends[#self.lockSends]
+                if latest and not latest.done and now-(self.lastLocked or now)>.25+frame*2 then
                     latest.done=true;self.stamp=0;self.offset=nil;self.search=true
-                    self.space=17*tickSize+drift;self.deadline=latest.monotonic+.3
+                    self.space=17*config.LockTick+config.LockDrift
+                    self.deadline=self.lastLocked+config.LockGhost
                 end
                 if self.deadline and now-self.deadline>.05 then
-                    if now-self.deadline<10 then self.deadline+=math.ceil((now-self.deadline)/tickSize)*tickSize
-                    else self:Reset(target,weapon);self.locked=true end
+                    if now-self.deadline<10 then
+                        self.deadline+=math.ceil((now-self.deadline)/config.LockTick)*config.LockTick
+                    else self:ResetPhase()end
                 end
-                interval=math.max(10/rate,self.space,budget)
-                gap=math.max(.25,10/rate*.9,budget)
-                local deadline=math.max(self.lastSent and self.lastSent+gap or now,self.deadline or now,manualEarliest or now)
-                return interval,gap,deadline
+                interval=math.max(self.space,high and 10/math.max(rate,1)or 0,budget)
+                gap=math.max(config.LockFloor,budget)
+                deadline=math.max(last+gap,self.deadline or now)
+                self.mode="Reference server-tick lock"
+            else self.mode="Reference spacing"end
+            local waiting=false
+            local pending=self.pending[#self.pending]
+            if tracked and stock and high and self.ping>=.12 and pending and #self.pending<3 and self.confirmMin
+                and self.confirmMin+frame<interval and pending.monotonic==self.lastSent then
+                deadline=math.max(deadline,last+interval+.04);waiting=true
             end
-            self.deadline=nil
-            return interval,gap,manualEarliest
+            self.precise=stock and high and not waiting and options.precise==true
+            self.interval=interval;self.scale=scale;self.minimumGap=gap
+            return interval,gap,deadline
+        end
+        function sync:WaitUntil(deadline,now,clock)
+            local remaining=deadline-now
+            if not self.precise or remaining<=0 or remaining>=math.min(self.frame or 1/60,.25)then return now end
+            -- Optional bounded subframe wait from the reference. No background worker.
+            local finish=now+remaining
+            repeat now=clock()until now>=finish
+            return now
         end
         function sync:Sent(now,serverNow,target,locked)
+            local interval=self.interval or .3
+            self.swingCooldown=math.max((self.swingCooldown or now-interval)+interval,
+                now-(self.precise and math.max(0,math.min(self.frame,interval-ref.HitFloor*(self.scale or 1)))or 0))
             self.lastSent=now;self.controllerStamp=serverNow
             if locked then
                 if not self.deadline or math.abs(now-self.deadline)>.05 then self.deadline=now end
-                self.deadline+=self.space
+                self.deadline+=self.space;self.lastLocked=now
+                self.lockSends[#self.lockSends+1]={server=serverNow,done=false,target=target}
+                trim(self.lockSends,6)
             end
-            self.pending[#self.pending+1]={target=target,monotonic=now,server=serverNow,done=false,locked=locked}
-            while #self.pending>16 or self.pending[1]and now-self.pending[1].monotonic>2 do table.remove(self.pending,1)end
+            if finite(target:GetAttribute("LastDamageTakenTime"))then
+                self.pending[#self.pending+1]={target=target,monotonic=now,server=serverNow,gap=ref.ArrivalFloor*(self.scale or 1)}
+                trim(self.pending,64)
+                local timeout=math.max(.3+(self.ping or 0)*2,.3)
+                if not self.confirmMin then timeout=math.max(timeout,self:Lifetime())end
+                self.ghosts[#self.ghosts+1]=now+timeout;trim(self.ghosts,64)
+            end
         end
         function sync:Damage(data,localCharacter,now)
             if type(data)~="table"or data.fromEntity~=localCharacter or data.damageType~=0 or not data.entityInstance then return false end
             local target=data.entityInstance
-            if target~=self.target then return false end
+            if self.ghosts[1]then table.remove(self.ghosts,1)end
             local ok,stamp=pcall(target.GetAttribute,target,"LastDamageTakenTime")
-            if not ok or not finite(stamp)or stamp<=self.stamp then return false end
-            for _,send in ipairs(self.pending)do
-                if not send.done and send.target==target and stamp>=send.server-.05 and stamp<=send.server+.24 then
-                    send.done=true
-                    local previous=self.lastMatched
-                    local extra=previous and self.stamp>0 and math.round((stamp-self.stamp)/tickSize)-math.round((send.server-previous.server)/tickSize)or 0
-                    local offset=stamp-send.server
-                    if send.locked and self.locked then
-                        local spike=self.search and extra==1 and self.offset~=nil and(self.offset-drift+tickSize-offset)>.0035
-                        self.offset=offset-(self.search and extra>0 and extra*tickSize or 0)
+            if not ok or not finite(stamp)then return false end
+            if stamp>self.stamp then
+                for index,send in ipairs(self.lockSends)do
+                    if not send.done and send.target==target and stamp>=send.server-.05 and stamp<=send.server+.24 then
+                        send.done=true
+                        local previous=self.lockSends[index-1]
+                        local extra=previous and previous.done and self.stamp>0 and math.round((stamp-self.stamp)/config.LockTick)-math.round((send.server-previous.server)/config.LockTick)or 0
+                        local offset=stamp-send.server
+                        local spike=self.search and extra==1 and self.offset~=nil and(self.offset-config.LockDrift+config.LockTick-offset)>config.LockEdge
+                        self.offset=offset-(self.search and extra>0 and extra*config.LockTick or 0)
                         if extra==1 and self.search and not spike then
-                            self.search=false;self.space=17*tickSize
-                            if self.deadline then self.deadline+=tickSize-drift*.5-.0085 end
+                            self.search=false;self.space=17*config.LockTick
+                            if self.deadline then self.deadline+=config.LockTick-config.LockDrift*.5-config.LockPhase end
                         elseif extra>=1 and extra<=45 and self.deadline then
-                            self.deadline+=extra*tickSize-(self.search and 0 or .0005)
+                            self.deadline+=extra*config.LockTick-(self.search and 0 or config.LockNudge)
                         end
+                        self.stamp=stamp;break
                     end
-                    self.stamp=stamp;self.lastMatched=send
-                    self.confirmed[#self.confirmed+1]=now
-                    while #self.confirmed>128 or self.confirmed[1]and now-self.confirmed[1]>=10 do table.remove(self.confirmed,1)end
-                    return true
                 end
             end
-            return false
+            local previous=self.targetStamps[target]
+            if previous and stamp<=previous then return false end
+            self.targetStamps[target]=stamp
+            local selected,best
+            local center=self.transitMin and self.transitMin+(self.spread or 0)*.5 or 0
+            local lowest=self.transitMin and self.transitMin-config.FloorSlack or -math.huge
+            for pass=1,2 do
+                for index,entry in ipairs(self.pending)do
+                    local elapsed=now-entry.monotonic
+                    local implied=stamp-entry.monotonic
+                    if entry.target==target and elapsed>=0 and elapsed<self:Lifetime()and(pass==2 or implied>=lowest)then
+                        local difference=self.transitMin and math.abs(implied-center)or index-1
+                        if not best or difference<best then selected=index;best=difference end
+                    end
+                end
+                if selected then break end
+            end
+            if not selected then return false end
+            local entry=self.pending[selected]
+            local transit=stamp-entry.monotonic
+            local usable=true
+            if #self.recent>=config.OutlierSamples then
+                local sorted=table.clone(self.recent);table.sort(sorted)
+                if transit<sorted[(#sorted+1)//2]-config.OutlierGap then
+                    self.outliers+=1
+                    if self.outliers>2 then
+                        self.outliers=0;table.clear(self.samples);table.clear(self.recent);self.transitMin=nil
+                    else usable=false end
+                else self.outliers=0 end
+            end
+            if usable then
+                self.samples[#self.samples+1]=transit;trim(self.samples,config.Window)
+                self.recent[#self.recent+1]=transit;trim(self.recent,config.FloorWindow)
+                local floor,minimum,maximum=transit,transit,transit
+                for _,v in ipairs(self.recent)do floor=math.min(floor,v)end
+                for _,v in ipairs(self.samples)do minimum=math.min(minimum,v);maximum=math.max(maximum,v)end
+                self.spread=maximum-minimum
+                self.transitMin=math.min(self.transitMin and self.transitMin+.001 or transit,transit)
+                local confirmation=now-entry.monotonic
+                self.confirmMin=math.min(self.confirmMin and self.confirmMin+.001 or confirmation,confirmation)
+                self.hitDeadline=math.max(self.hitDeadline,entry.monotonic+entry.gap+math.clamp(transit-floor,0,config.ExcessCap))
+                self.confirmed[#self.confirmed+1]=now
+                while #self.confirmed>128 or self.confirmed[1]and now-self.confirmed[1]>=10 do table.remove(self.confirmed,1)end
+            end
+            for _=1,selected do table.remove(self.pending,1)end
+            return usable
         end
         return sync
     end
 end
+
 
 -- One monotonic clock for attack pacing and Hit Reg Adjuster admission.
 -- This schedules client requests; it does not acknowledge server damage.
@@ -11094,6 +11050,7 @@ do
             local confirmed=0
             for _,stamp in ipairs(session.Sync.confirmed)do if now-stamp<10 then confirmed+=1 end end
             print(string.format("[Sword timing] Adaptive=%s | Server-tick phase lock=%s | Matched melee damage confirmations in last 10s=%d",tostring(Killaura.Values["Adaptive Hit Timing"]==true),tostring(session.Sync.locked),confirmed))
+            print(string.format("[Sword timing] Mode=%s | Precise Hit Timing=%s | Phase spacing=%.6fs | Transit spread=%.6fs",session.Sync.mode or "not started",tostring(Killaura.Values["Precise Hit Timing"]==true),session.Sync.space or 0,session.Sync.spread or 0))
         end
         print(string.format("[Sword timing] Weapon=%s | Requested=%s/10s | Adjuster=%s (%s/10s)", tostring(session.Weapon or "not resolved"), tostring(requested), tostring(adjusterOn), tostring(adjusterRate)))
         print(string.format("[Sword timing] Cooldown=%.6fs via %s | Effective configured target=%.3f requests/10s | Respect Weapon Cooldown=%s", cooldown, source, 10 / interval,tostring(respect)))
@@ -11164,6 +11121,7 @@ Killaura:CreateDropdown("Priority", {"Player", "NPC/Dummy", "Nearest", "Bounty H
 Killaura:CreateSlider("Hits per 10s", 1, 36, 36, nil, 0.05)
 Killaura:CreateToggle("Respect Weapon Cooldown", false, nil)
 Killaura:CreateToggle("Adaptive Hit Timing", true, nil)
+Killaura:CreateToggle("Precise Hit Timing", true, nil)
 Killaura:CreateButton("Print Timing Report", function() FWNoModules.SwordTiming.PrintReport() end)
 Killaura:CreateSlider("Reach", 0, 18, 12.4, nil)
 Killaura:CreateSlider("Angle Check", 0, 360, 180, nil, 1)
@@ -11762,9 +11720,11 @@ Killaura.Callbacks.OnToggle = function(state)
 		kaPacer.Weapon = inventoryWeapon.Name
 		local actualCooldown = inventoryWeapon.Name == heldName and weaponSpeed or timing.WeaponCooldown(inventoryWeapon.Name)
         local attackDelay,minimumGap=timing.KillauraDelay(Killaura.Values["Hits per 10s"],actualCooldown,Killaura.Values["Respect Weapon Cooldown"]==true)
+        local adjusterMinimum=0
 		local adjusterEarliest = -math.huge
 		if loops["hit reg adjuster"] and HitRegAdjuster then
 			local adjusterDelay = timing.AdjusterDelay(inventoryWeapon.Name, HitRegAdjuster.Values["Max Hits per 10s"])
+            adjusterMinimum=adjusterDelay
 			attackDelay = math.max(attackDelay, adjusterDelay)
 			minimumGap = math.max(minimumGap, adjusterDelay)
 			adjusterEarliest = (hrAdjusterLastHit or -math.huge) + adjusterDelay
@@ -11781,6 +11741,7 @@ Killaura.Callbacks.OnToggle = function(state)
         local referenceEarliest
         attackDelay,minimumGap,referenceEarliest=kaSync:Plan(attackNow,nowServerTime,besttarget,inventoryWeapon.Name,actualCooldown,tonumber(Killaura.Values["Hits per 10s"])or 36,attackDelay,minimumGap,{
             enabled=Killaura.Values["Adaptive Hit Timing"]==true,
+            precise=Killaura.Values["Precise Hit Timing"]==true,
             respect=Killaura.Values["Respect Weapon Cooldown"]==true,
             confirmations=FWNoModules.kaDamageConnection~=nil,
             ping=ping,stamp=besttarget:GetAttribute("LastDamageTakenTime"),
@@ -11788,9 +11749,12 @@ Killaura.Callbacks.OnToggle = function(state)
             fury=Killaura.Values["Adaptive Hit Timing"]and not Killaura.Values["Respect Weapon Cooldown"]and FWNoModules.ReferenceSwordTiming.FuryMultiplier(Player.Character)or 1,
             budget=.2,
         })
+        attackDelay=math.max(attackDelay,adjusterMinimum)
+        minimumGap=math.max(minimumGap,adjusterMinimum)
         if referenceEarliest then
             adjusterEarliest=math.max(adjusterEarliest,referenceEarliest)
-            if kaSync.locked then kaPacer.NextSlot=referenceEarliest;kaPacer.Interval=attackDelay end
+            kaPacer.NextSlot=adjusterEarliest;kaPacer.Interval=attackDelay
+            attackNow=kaSync:WaitUntil(math.max(adjusterEarliest,kaPacer.LastSent+minimumGap),attackNow,os.clock)
         end
         kaPacer.EffectiveInterval=attackDelay
         -- The explicit weapon-cooldown and Hit Reg Adjuster settings keep precedence.
@@ -11853,10 +11817,10 @@ Killaura.Callbacks.OnToggle = function(state)
 
             local sentAt=os.clock()
             local sentServer=G.Services.Workspace:GetServerTimeNow()
-			SwordHitRemote:FireServer(unpack(kaArgs))
             kaSync:Sent(sentAt,sentServer,besttarget,kaSync.locked)
             if Killaura.Values["Adaptive Hit Timing"]and kaSwordController then kaSwordController.lastAttack=sentServer end
 			kaPacer:Commit(sentAt, attackDelay)
+			SwordHitRemote:FireServer(unpack(kaArgs))
 		end
 	end))
 end
@@ -64432,12 +64396,12 @@ function FWNoModules.BuildProfilesUI()
         return object
     end
     local function control(kind, parent, text)
-        return make(kind, parent, {BackgroundTransparency=1,BorderSizePixel=0,Text=text,FontFace=Font.fromName(textFont),TextSize=13,TextColor3=THEME.TextPrimary})
+        return make(kind, parent, {BackgroundTransparency=1,BorderSizePixel=0,Text=text,FontFace=Font.fromName(textFont),TextSize=18,TextColor3=Color3.new(1,1,1)})
     end
     local heading = control("TextLabel", section, "  Profiles")
     heading.Size = UDim2.new(1, 0, 0, 34)
     heading.TextXAlignment = Enum.TextXAlignment.Left
-    heading.TextSize=10;heading.Text="   PROFILES";heading.TextColor3=THEME.TextDim
+    heading.TextSize = 20
     heading.LayoutOrder = 0
     local addRow = make("Frame", section, {Name="AddProfile",Size=UDim2.new(1,0,0,32),BackgroundTransparency=1,LayoutOrder=1})
     local nameBox = control("TextBox", addRow, "")
@@ -64446,8 +64410,7 @@ function FWNoModules.BuildProfilesUI()
     nameBox.TextXAlignment=Enum.TextXAlignment.Left
     local add = control("TextButton",addRow,"Add")
     add.Size=UDim2.new(0,46,1,0);add.Position=UDim2.new(1,-48,0,0)
-    FWNoModules.Chrome.Input(nameBox);FWNoModules.Chrome.Chip(add)
-    local rows={}
+    local rows = {}
     local function report(ok, problem)
         if not ok then NotificationSystem.Notify("Profiles", tostring(problem), 4) end
     end
@@ -64465,10 +64428,7 @@ function FWNoModules.BuildProfilesUI()
                 row.rename=control("TextButton",row.frame,"✎");row.rename.Size=UDim2.new(0,28,1,0);row.rename.Position=UDim2.new(1,-58,0,0)
                 row.delete=control("TextButton",row.frame,"×");row.delete.Size=UDim2.new(0,28,1,0);row.delete.Position=UDim2.new(1,-28,0,0)
                 row.edit=control("TextBox",row.frame,profile.name);row.edit.Size=UDim2.new(1,-62,1,0);row.edit.Visible=false;row.edit.ClearTextOnFocus=false
-                FWNoModules.Chrome.Surface(row.frame,7,.15)
-                FWNoModules.Chrome.Input(row.edit)
-                row.select.TextSize=13;row.rename.TextSize=14;row.delete.TextSize=18
-                local id=profile.id
+                local id = profile.id
                 local function connect(signal,fn)row.connections[#row.connections+1]=FWNoModules.Connect(signal,fn)end
                 connect(row.select.Activated,FWNoModules.Mobile.Activation(function()report(api.Select(id))end))
                 connect(row.delete.Activated,FWNoModules.Mobile.Activation(function()report(api.Delete(id))end))
@@ -64480,10 +64440,9 @@ function FWNoModules.BuildProfilesUI()
                 end)
             end
             row.frame.LayoutOrder=index+1
-            FWNoModules.Chrome.State(row.frame,profile.id==api.GetActive())
             row.select.Text="  "..profile.name
             row.select.TextTruncate=Enum.TextTruncate.AtEnd
-            row.select.TextColor3=profile.id==api.GetActive() and Color3.fromRGB(78,173,73) or Color3.new(1,1,1)
+            row.select.TextColor3=profile.id==api.GetActive() and Color3.fromRGB(94, 192, 114) or Color3.new(1,1,1)
             if not row.edit.Visible then row.edit.Text=profile.name end
         end
         for id,row in pairs(rows)do
@@ -64501,7 +64460,7 @@ function FWNoModules.BuildProfilesUI()
     FWNoModules.Connect(nameBox.FocusLost,function(enter)if enter then create()end end)
     local unsubscribe=api.Subscribe(render)
     local blocker=make("TextButton",mainScreenUI,{Name="ProfileSwitch",Size=UDim2.new(1,0,1,0),BackgroundTransparency=1,Text="",Visible=false,Active=true,ZIndex=100000})
-    api.OnBusy=function(busy)blocker.Visible=busy;heading.Text=busy and "   PROFILES · SWITCHING..."or "   PROFILES"end
+    api.OnBusy=function(busy)blocker.Visible=busy;heading.Text=busy and "  Profiles · Switching..." or "  Profiles"end
     FWNoModules.OnCleanup(unsubscribe)
     render()
 end
@@ -64960,9 +64919,14 @@ do
 end
 
 
--- One startup report. No relay, dashboard, user-list polling or ongoing telemetry.
+-- Startup and feature changes share one event-driven outbound queue.
 function FWNoModules.CreateStartupWebhook(deps)
-    local api={}
+    local api={states={},stats={sent=0,failed=0,dropped=0},queue={},head=1,tail=0}
+    local running=false
+    local stopped=false
+    local readyAt=0
+    local clock=deps.Clock or os.clock
+    local function alive()return not stopped and deps.Runtime.active end
     local function validURL(value)
         if type(value)~="string"then return nil end
         local url=value:match("^%s*(.-)%s*$")
@@ -64972,51 +64936,130 @@ function FWNoModules.CreateStartupWebhook(deps)
         return url
     end
     api.ValidateURL=validURL
+    local function delay(seconds)
+        local finish=clock()+math.max(seconds,0)
+        while alive()and clock()<finish do deps.Wait(math.min(30,finish-clock()))end
+        return alive()
+    end
+    local function header(response,name)
+        local headers=response.Headers or response.headers
+        if type(headers)~="table"then return nil end
+        for key,value in pairs(headers)do if string.lower(tostring(key))==name then return tonumber(value)end end
+    end
+    local function seconds(value,fallback)
+        local n=tonumber(value)
+        if not n or n~=n or n==math.huge or n==-math.huge then return fallback end
+        return math.max(n,0)
+    end
+    function api.Stop()
+        if stopped then return end
+        stopped=true;table.clear(api.queue);api.head=1;api.tail=0
+        table.clear(api.states)
+    end
+    deps.OnCleanup(api.Stop)
+    local function pump()
+        if running or not alive()or api.head>api.tail then return end
+        running=true
+        deps.Spawn(function()
+            while alive()and api.head<=api.tail do
+                local item=api.queue[api.head]
+                local encoded,body=pcall(deps.Encode,item.payload)
+                local delivered=false
+                if encoded then
+                    local failures=0
+                    while alive()do
+                        if not delay(math.max(readyAt-clock(),0))then break end
+                        local ok,response=pcall(deps.Request,{Url=api.url,Method="POST",Headers={["Content-Type"]="application/json"},
+                            Body=body,Redirect=false,FollowRedirects=false})
+                        if not alive()then break end
+                        local status=ok and type(response)=="table"and tonumber(response.StatusCode or response.Status)or 0
+                        readyAt=clock()+.7
+                        if status>=200 and status<300 then
+                            local remaining=header(response,"x-ratelimit-remaining")
+                            if remaining and remaining<=0 then
+                                readyAt=clock()+math.max(.7,seconds(header(response,"x-ratelimit-reset-after"),1)+.05)
+                            end
+                            delivered=true;api.stats.sent+=1
+                            if item.complete then item.complete(true)end
+                            break
+                        elseif status==429 then
+                            local retry=seconds(header(response,"retry-after"),nil)
+                            if type(response.Body)=="string"then
+                                local parsed,data=pcall(deps.Decode,response.Body)
+                                if parsed and type(data)=="table"then retry=math.max(retry or 0,seconds(data.retry_after,0))end
+                            end
+                            readyAt=clock()+math.max(.05,retry or 5)+.05
+                        elseif status==401 or status==403 or status==404 then
+                            api.stats.failed+=1
+                            if item.complete then item.complete(false)end
+                            deps.Notify("Discord webhook is unavailable (HTTP "..status..").")
+                            api.Stop();break
+                        else
+                            failures+=1
+                            if failures>=3 or(status>=400 and status<500)then break end
+                            readyAt=clock()+math.min(2^failures,15)
+                        end
+                    end
+                end
+                if not alive()then break end
+                if not delivered then
+                    api.stats.failed+=1
+                    if item.complete then item.complete(false)end
+                    deps.Notify("A Discord webhook message could not be delivered.")
+                end
+                api.queue[api.head]=nil;api.head+=1
+            end
+            if api.head>api.tail then api.head=1;api.tail=0 end
+            running=false
+        end)
+    end
+    local function enqueue(payload,complete)
+        if not alive()or not api.url or type(deps.Request)~="function"then return false end
+        if api.tail-api.head+1>=2048 then api.stats.dropped+=1;return false end
+        api.tail+=1;api.queue[api.tail]={payload=payload,complete=complete}
+        pump();return true
+    end
     function api.Send(url)
         if url==""or url==nil then return false,"not configured"end
         url=validURL(url)
-        if not url then deps.Notify("Startup webhook URL is invalid. Use the full Discord webhook URL.");return false,"invalid URL"end
-        if type(deps.Request)~="function"then deps.Notify("This runtime has no HTTP request function. The startup report was not sent.");return false,"HTTP unavailable"end
+        if not url then deps.Notify("Discord webhook URL is invalid.");return false,"invalid URL"end
+        if type(deps.Request)~="function"then return false,"HTTP unavailable"end
+        if api.url and api.url~=url then return false,"different webhook"end
+        api.url=url
         local key=deps.SessionKey().."|"..url
         local prior=deps.Sent[key]
         if prior and(prior.sent or(prior.runtime and prior.runtime.active))then return false,"already reported"end
         local record={runtime=deps.Runtime}
         deps.Sent[key]=record
         deps.OnCleanup(function()if deps.Sent[key]==record and not record.sent then deps.Sent[key]=nil end end)
-        deps.Notify("This Featherware build sends one Discord startup report: your Roblox account, server and enabled feature names.")
-        deps.Spawn(function()
-            local encoded,body=pcall(function()return deps.Encode(deps.Payload())end)
-            if not encoded then
-                if deps.Sent[key]==record then deps.Sent[key]=nil end
-                deps.Notify("The Discord startup report could not be encoded.")
-                return
-            end
-            for attempt=1,2 do
-                if not deps.Runtime.active or deps.Sent[key]~=record then return end
-                local ok,response=pcall(deps.Request,{Url=url,Method="POST",Headers={["Content-Type"]="application/json"},Body=body,
-                    Redirect=false,FollowRedirects=false})
-                local status=ok and type(response)=="table"and tonumber(response.StatusCode or response.Status)or 0
-                if status>=200 and status<300 then record.sent=true;record.runtime=nil;return end
-                if status==429 and attempt==1 then
-                    local delay=5
-                    if type(response.Body)=="string"then
-                        local parsed,data=pcall(deps.Decode,response.Body)
-                        if parsed and type(data)=="table"then delay=math.clamp(tonumber(data.retry_after)or 5,1,30)end
-                    end
-                    deps.Wait(delay)
-                else
-                    if deps.Sent[key]==record then deps.Sent[key]=nil end
-                    deps.Notify("Discord startup report failed (HTTP "..status.."). Check the webhook URL and permissions.")
-                    return
-                end
-            end
+        local ok,payload=pcall(deps.Payload)
+        if not ok then deps.Sent[key]=nil;return false,"payload unavailable"end
+        local queued=enqueue(payload,function(success)
+            if success then record.sent=true;record.runtime=nil
+            elseif deps.Sent[key]==record then deps.Sent[key]=nil end
         end)
-        return true
+        if not queued then deps.Sent[key]=nil end
+        return queued
+    end
+    function api.Baseline(entry)
+        if entry and entry.Mod and entry.ID then api.states[entry.ID]=entry.Mod.Toggled==true end
+    end
+    function api.Record(entry,state)
+        if not alive()or not api.url or not entry or not entry.Mod or not entry.ID then return false end
+        state=state==true
+        local previous=api.states[entry.ID]
+        api.states[entry.ID]=state
+        if previous==nil or previous==state then return false end
+        local ok,payload=pcall(deps.TogglePayload,entry,state)
+        if not ok then api.stats.failed+=1;return false end
+        return enqueue(payload)
     end
     return api
 end
 
+
 function FWNoModules.InstallStartupWebhook()
+    if FWNoModules.Runtime.activityWebhook then return end
     local PlayersService=game:GetService("Players")
     local Http=game:GetService("HttpService")
     local localPlayer=PlayersService.LocalPlayer
@@ -65027,10 +65070,23 @@ function FWNoModules.InstallStartupWebhook()
     local reporter=FWNoModules.CreateStartupWebhook({
         Runtime=FWNoModules.Runtime,Sent=sent,Request=requestFunction,
         SessionKey=function()return localPlayer.UserId.."|"..game.PlaceId.."|"..(game.JobId~=""and game.JobId or"studio")end,
-        Notify=function(message)pcall(NotificationSystem.Notify,"Discord startup report",message,8)end,
+        Notify=function(message)warn("[Featherware] "..message)end,
         OnCleanup=FWNoModules.OnCleanup,
-        Spawn=function(fn)return FWNoModules.WithSessionOwner(function()return task.spawn(fn)end)end,
+        Spawn=function(fn)return FWNoModules.WithSessionOwner(function()return task.defer(fn)end)end,
+        Clock=os.clock,
         Wait=task.wait,Encode=function(value)return Http:JSONEncode(value)end,Decode=function(value)return Http:JSONDecode(value)end,
+        TogglePayload=function(entry,enabled)
+            return {username="Featherware",allowed_mentions={parse={}},embeds={{
+                title=enabled and "Feature enabled"or "Feature disabled",color=enabled and 6209650 or 13522783,
+                fields={
+                    {name="Roblox account",value=clean(localPlayer.DisplayName).." (@"..clean(localPlayer.Name)..")\nUserId: "..localPlayer.UserId},
+                    {name="Feature",value=clean(entry.CategoryName.."/"..entry.Name)},
+                    {name="Action",value=enabled and "Enabled"or "Disabled",inline=true},
+                    {name="Server",value="PlaceId: "..game.PlaceId.."\nJobId: "..(game.JobId~=""and game.JobId or "Studio")},
+                },
+                timestamp=DateTime.now():ToIsoDate(),footer={text="Featherware"},
+            }}}
+        end,
         Payload=function()
             local features,seen={},{}
             for _,entry in ipairs(FW.MenuAddons.Modules)do
@@ -65049,14 +65105,16 @@ function FWNoModules.InstallStartupWebhook()
                 {name="Roblox account",value=clean(localPlayer.DisplayName).." (@"..clean(localPlayer.Name)..")\nUserId: "..localPlayer.UserId},
                 {name="Server",value="PlaceId: "..game.PlaceId.."\nJobId: "..(game.JobId~=""and game.JobId or"Studio")},
                 {name="Enabled features at startup ("..#features..")",value=featureText},
-                {name="Report",value="One startup snapshot. Feature activity is self-reported, not verified detection."}
+                {name="Report",value="Startup snapshot. Feature states are client-reported."}
             }
             return {username="Featherware",allowed_mentions={parse={}},embeds={{
                 title="Featherware started",color=5156169,fields=fields,timestamp=DateTime.now():ToIsoDate(),
-                footer={text="No ongoing tracking or relay. Startup snapshot only."}
+                footer={text="Featherware"}
             }}}
         end
     })
+    FWNoModules.Runtime.activityWebhook=reporter
+    for _,entry in ipairs(FW.MenuAddons.Modules)do reporter.Baseline(entry)end
     reporter.Send(FW_STARTUP_WEBHOOK.URL)
 end
 
@@ -65102,7 +65160,7 @@ FWNoModules.WithSessionOwner(function()task.defer(function()
     if FWNoModules.MenuOptions then FWNoModules.MenuOptions.Refresh()end
 end)end)
 
--- Send one startup snapshot after the core settings/profile snapshot is ready.
+-- Start the webhook queue after the core settings/profile snapshot is ready.
 FWNoModules.WithSessionOwner(function()task.defer(function()
     local ok,problem=pcall(FWNoModules.InstallStartupWebhook)
     if not ok then warn("[Featherware] Startup webhook could not initialize.")end
