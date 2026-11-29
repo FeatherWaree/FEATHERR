@@ -2904,6 +2904,91 @@ do
         changed()
         return true, id
     end
+    -- Portable settings data. Import never evaluates code or accepts file paths.
+    local sharePrefix="FWPROFILE1:"
+    local shareLimit=2*1024*1024
+    local function shareableKey(key)
+        return type(key)=="string"and not key:lower():find("webhook",1,true)
+            and not key:match("^FW_Usage")and not key:match("^FW_Reporting")
+    end
+    local function validateShared(value,depth,budget)
+        budget.count+=1
+        if budget.count>50000 or depth>32 then error("This profile is too complex.")end
+        local kind=type(value)
+        if kind=="number"then
+            if value~=value or math.abs(value)==math.huge then error("Profile contains an invalid number.")end
+        elseif kind=="table"then
+            local tag=value.__fw_type
+            if tag~=nil then
+                local fields=({Color3={"R","G","B"},Vector3={"X","Y","Z"},Vector2={"X","Y"},UDim2={"XS","XO","YS","YO"}})[tag]
+                if fields then
+                    for _,field in ipairs(fields)do if type(value[field])~="number"then error("Invalid "..tag.." value.")end end
+                elseif tag=="EnumItem"then
+                    if type(value.enum)~="string"or type(value.name)~="string"then error("Invalid key or font value.")end
+                    local ok,item=pcall(function()return Enum[value.enum][value.name]end)
+                    if not ok or item==nil then error("This profile uses an unsupported key or font.")end
+                elseif tag~="Nil"then error("Unsupported profile value.")end
+            end
+            for key,item in pairs(value)do
+                if type(key)~="string"and(type(key)~="number"or key<1 or key%1~=0)then error("Invalid profile key.")end
+                validateShared(item,depth+1,budget)
+            end
+        elseif kind~="string"and kind~="boolean"and kind~="nil"then error("Unsupported profile data.")end
+    end
+    function api.Export()
+        if api.busy or not api.ready then return false,"Please wait for the current change."end
+        local profile=record(manifest.active)
+        local settings=api.Snapshot()
+        for key in pairs(settings)do if not shareableKey(key)then settings[key]=nil end end
+        local ok,text=pcall(function()
+            return sharePrefix..HttpService:JSONEncode({format="FeatherwareProfile",version=1,name=profile.name,settings=encode(settings)})
+        end)
+        if not ok then return false,"This profile could not be exported."end
+        if #text>shareLimit then return false,"This profile is too large to share."end
+        return true,text
+    end
+    function api.Import(text)
+        if api.busy or not api.ready then return false,"Please wait for the current change."end
+        if type(text)~="string"or #text==0 then return false,"Paste the profile text first."end
+        if #text>shareLimit then return false,"The pasted profile is too large."end
+        text=text:gsub("^%s*FWPROFILE1:%s*","",1)
+        local parsed,data=pcall(function()return HttpService:JSONDecode(text)end)
+        if not parsed or type(data)~="table"or data.format~="FeatherwareProfile"or data.version~=1 or type(data.settings)~="table"or data.settings.__fw_type~=nil then
+            return false,"That is not a Featherware profile. Paste the full exported text."
+        end
+        if type(data.name)~="string"or #data.name>512 then return false,"Invalid profile name."end
+        local validated,snapshot=pcall(function()
+            validateShared(data.settings,0,{count=0})
+            local clean={}
+            for key,value in pairs(data.settings)do
+                if type(key)~="string"then error("Invalid profile settings.")end
+                if shareableKey(key)then clean[key]=value end
+            end
+            return decode(clean)
+        end)
+        if not validated then return false,tostring(snapshot)end
+        local ok,problem=api.Flush();if not ok then return false,problem end
+        for key,value in pairs(api.Snapshot())do if not shareableKey(key)then snapshot[key]=clone(value)end end
+        local name=data.name~=""and data.name or "Imported profile"
+        local existing={};for _,item in ipairs(manifest.profiles)do existing[item.name]=true end
+        local base=name;local suffix=2
+        while existing[name]do name=base.." ("..suffix..")";suffix+=1 end
+        local id=tostring(manifest.nextId)
+        local item={id=id,name=name,path=FILE_NAME..".profile_"..id..".json"}
+        ok,problem=write(item.path,snapshot);if not ok then return false,problem end
+        local previousNext=manifest.nextId
+        manifest.nextId+=1;manifest.profiles[#manifest.profiles+1]=item;cache[id]=snapshot
+        ok,problem=api.Select(id,true)
+        if not ok then
+            local index=table.find(manifest.profiles,item)
+            if index then table.remove(manifest.profiles,index)end
+            cache[id]=nil;manifest.nextId=previousNext
+            if delfile then pcall(delfile,item.path)end
+            changed();return false,problem
+        end
+        return true,id
+    end
+
     function api.Rename(id, name)
         local item = record(id)
         if api.busy or not item then return false, "Profile not found." end
@@ -37195,18 +37280,50 @@ function FWNoModules.ConfigureFeaturePort(port,FW,menu,save)
     return port
 end
 
+-- One deadline per selected-rate attack. No idle worker or stored catch-up burst.
+function FWNoModules.CreateSelectedAuraRate()
+    local api={}
+    function api:Reset()
+        self.next=nil;self.rate=nil;self.interval=nil;self.minimumGap=nil
+    end
+    function api:Deadline(now,rate,cooldown,frame,lastHit)
+        rate=tonumber(rate)or 36
+        if rate~=rate or math.abs(rate)==math.huge then rate=36 end
+        rate=math.clamp(rate,1,36)
+        if rate>=36 then self:Reset();return nil end
+        local interval=math.max(10/rate,cooldown or 0)
+        local minimumGap=math.max(cooldown or 0,interval-math.min(frame or 1/60,interval*.1))
+        if self.rate~=rate or self.interval~=interval or not self.next then
+            self.rate=rate;self.interval=interval
+            self.next=lastHit and lastHit>0 and math.max(now,lastHit+interval)or now
+        end
+        self.minimumGap=minimumGap
+        if now-self.next>=interval then self.next=now end
+        return math.max(self.next,lastHit and lastHit>0 and lastHit+minimumGap or now),interval
+    end
+    function api:Commit(now)
+        if not self.interval then return end
+        self.next=math.max((self.next or now)+self.interval,now+(self.minimumGap or self.interval))
+    end
+    return api
+end
+
 function FWNoModules.InstallFeaturePort()
     local port=FWNoModules.BuildFeaturePort(FW,{Combat=Combat,Blatant=Movement,Render=Visuals,Utility=Utility,World=FW:CreateCategory("World"),Inventory=FW:CreateCategory("Inventory"),Kits=Kits,Legit=GameTab},mainScreenUI,saveConfigToPC,function(...)return NotificationSystem.Notify(...)end,makeDraggable,UninjectFW)
     -- Reuse the existing feature button, hotkey, favourites ID and profile state.
     -- Retain legacy values for old profiles. Original source controls replace their rows.
     for _,row in ipairs(Killaura.MenuEntry.Settings:GetChildren())do
-        if row:IsA("GuiObject")and not tostring(row:GetAttribute("FWSettingName")or ""):find("Range Visualiser",1,true)then row.Visible=false end
+        if row:IsA("GuiObject")then
+            local name=tostring(row:GetAttribute("FWSettingName")or "")
+            if name=="Hits per 10s"then row.Visible=true
+            elseif not name:find("Range Visualiser",1,true)then row.Visible=false end
+        end
     end
     if kaHeartbeatConn then kaHeartbeatConn:Disconnect();kaHeartbeatConn=nil end
     if FWNoModules.kaDamageConnection then FWNoModules.ReleaseConnection(FWNoModules.kaDamageConnection);FWNoModules.kaDamageConnection=nil end
     local originalAura=port.RegisterFeature({Name="Killaura",Category="Combat",Native=Killaura,Tooltip="Original supplied Killaura, including High hitreg phase locking and ZAP damage feedback."})
     FWNoModules.OriginalKillauraModule=originalAura
-    port.PrepareSettings({["Killaura"]={{["Method"]="CreateTargets",["Options"]={["Players"]=true,["NPCs"]=true,["Name"]="Targets"},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Swing range",["Min"]=1,["Max"]=28,["Default"]=28},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Attack range",["Min"]=1,["Max"]=18.1,["Default"]=18.1,["Tooltip"]="Maximum distance to attack a target, including targets above or below you\nMeasured where the server sees both of you, so a target running at you has less reach than one running away"},["Dynamic"]={}},{["Method"]="CreateButton",["Options"]={["Name"]="Sync to legit ranges",["Tooltip"]="Drops every range down to what the sword in your toolset actually reaches"},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Max angle",["Min"]=1,["Max"]=360,["Default"]=360},["Dynamic"]={}},{["Method"]="CreateTwoSlider",["Options"]={["Name"]="Air hit chance",["Min"]=0,["Max"]=100,["DefaultMin"]=100,["DefaultMax"]=100,["Tooltip"]="Chance to land a hit while the target is off the ground, rolled fresh between the two values on every swing"},["Dynamic"]={}},{["Method"]="CreateTwoSlider",["Options"]={["Name"]="Swing time",["Min"]=0.11,["Max"]=2,["DefaultMin"]=0.11,["DefaultMax"]=0.11,["Decimal"]=100,["Tooltip"]="Seconds between swing animations, rolled fresh between the two values on every swing"},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Attack speed",["Min"]=0,["Max"]=1,["Decimal"]=100,["Default"]=0},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="High hitreg",["Default"]=true,["Tooltip"]="Adapts sword timing to reduce ghost hits"},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Max targets",["Min"]=1,["Max"]=5,["Default"]=5},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Fast Hits",["Default"]=false,["Tooltip"]="Deals more damage quicker using projectiles"},["Dynamic"]={}},{["Method"]="CreateTextList",["Options"]={["Name"]="Projectiles",["Default"]={"arrow","snowball"},["Visible"]=false,["Tooltip"]="Projectiles to use for fasthits"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use sophia",["Visible"]=false,["Tooltip"]="Also shoots sophia's frost staff, swapping it out of mist mode on its own"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use whim",["Visible"]=false,["Tooltip"]="Also casts whim's magic book, follows whatever element you have cycled"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use nazar",["Visible"]=false,["Tooltip"]="Also shoots nazar's life bow, crossbow and headhunter"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use umeko",["Visible"]=false,["Tooltip"]="Also throws umeko's chakram, waiting for it to come back between throws"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use Lasso",["Visible"]=false,["Tooltip"]="Also throws lassy's lasso, waiting out its cooldown between throws"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Legit Switch",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Fire rate",["Min"]=0,["Max"]=2,["Decimal"]=100,["Visible"]=false,["Default"]=0.05},["Dynamic"]={}},{["Method"]="CreateTwoSlider",["Options"]={["Name"]="Continue swing",["Min"]=0,["Max"]=1000,["DefaultMin"]=0,["DefaultMax"]=0,["Tooltip"]="Keeps playing the swing animation for a random amount of ms after you stop targeting"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Require mouse down"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="AFK check",["Tooltip"]="Stops attacking once you have not touched your mouse or keyboard for 30 seconds"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Attackable check"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="No Swing"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="GUI check"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Show target"},["Dynamic"]={}},{["Method"]="CreateDropdown",["Options"]={["Name"]="Box Animation",["List"]={"Bounce"},["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Start Animation Speed",["Min"]=0,["Max"]=10,["Default"]=0.9,["Decimal"]=30,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="End Animation Speed",["Min"]=0,["Max"]=10,["Default"]=1.4,["Decimal"]=30,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateColorSlider",["Options"]={["Name"]="Target Color",["DefaultHue"]=0.6,["DefaultOpacity"]=0.5,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateColorSlider",["Options"]={["Name"]="Attack Color",["DefaultOpacity"]=0.5,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Target particles"},["Dynamic"]={}},{["Method"]="CreateTextBox",["Options"]={["Name"]="Texture",["Default"]="rbxassetid://14736249347",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateColorSlider",["Options"]={["Name"]="Color Begin",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateColorSlider",["Options"]={["Name"]="Color End",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Size",["Min"]=0,["Max"]=1,["Decimal"]=100,["Default"]=0.2,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Face target"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Custom Animation"},["Dynamic"]={}},{["Method"]="CreateDropdown",["Options"]={["Name"]="Animation Mode",["List"]={"Normal","Random"},["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Animation Speed",["Min"]=0,["Max"]=2,["Default"]=1,["Decimal"]=10,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="No Tween",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Limit to items",["Tooltip"]="Only attacks when the sword is held"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Swing only",["Tooltip"]="Only attacks while swinging manually"},["Dynamic"]={}}}})
+    port.PrepareSettings({["Killaura"]={{["Method"]="CreateTargets",["Options"]={["Players"]=true,["NPCs"]=true,["Name"]="Targets"},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Swing range",["Min"]=1,["Max"]=28,["Default"]=28},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Attack range",["Min"]=1,["Max"]=18.1,["Default"]=18.1,["Tooltip"]="Maximum distance to attack a target, including targets above or below you\nMeasured where the server sees both of you, so a target running at you has less reach than one running away"},["Dynamic"]={}},{["Method"]="CreateButton",["Options"]={["Name"]="Sync to legit ranges",["Tooltip"]="Drops every range down to what the sword in your toolset actually reaches"},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Max angle",["Min"]=1,["Max"]=360,["Default"]=360},["Dynamic"]={}},{["Method"]="CreateTwoSlider",["Options"]={["Name"]="Air hit chance",["Min"]=0,["Max"]=100,["DefaultMin"]=100,["DefaultMax"]=100,["Tooltip"]="Chance to land a hit while the target is off the ground, rolled fresh between the two values on every swing"},["Dynamic"]={}},{["Method"]="CreateTwoSlider",["Options"]={["Name"]="Swing time",["Min"]=0.11,["Max"]=2,["DefaultMin"]=0.11,["DefaultMax"]=0.11,["Decimal"]=100,["Tooltip"]="Seconds between swing animations, rolled fresh between the two values on every swing"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="High hitreg",["Default"]=true,["Tooltip"]="Adapts sword timing to reduce ghost hits"},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Max targets",["Min"]=1,["Max"]=5,["Default"]=5},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Fast Hits",["Default"]=false,["Tooltip"]="Deals more damage quicker using projectiles"},["Dynamic"]={}},{["Method"]="CreateTextList",["Options"]={["Name"]="Projectiles",["Default"]={"arrow","snowball"},["Visible"]=false,["Tooltip"]="Projectiles to use for fasthits"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use sophia",["Visible"]=false,["Tooltip"]="Also shoots sophia's frost staff, swapping it out of mist mode on its own"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use whim",["Visible"]=false,["Tooltip"]="Also casts whim's magic book, follows whatever element you have cycled"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use nazar",["Visible"]=false,["Tooltip"]="Also shoots nazar's life bow, crossbow and headhunter"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use umeko",["Visible"]=false,["Tooltip"]="Also throws umeko's chakram, waiting for it to come back between throws"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use Lasso",["Visible"]=false,["Tooltip"]="Also throws lassy's lasso, waiting out its cooldown between throws"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Legit Switch",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Fire rate",["Min"]=0,["Max"]=2,["Decimal"]=100,["Visible"]=false,["Default"]=0.05},["Dynamic"]={}},{["Method"]="CreateTwoSlider",["Options"]={["Name"]="Continue swing",["Min"]=0,["Max"]=1000,["DefaultMin"]=0,["DefaultMax"]=0,["Tooltip"]="Keeps playing the swing animation for a random amount of ms after you stop targeting"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Require mouse down"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="AFK check",["Tooltip"]="Stops attacking once you have not touched your mouse or keyboard for 30 seconds"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Attackable check"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="No Swing"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="GUI check"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Show target"},["Dynamic"]={}},{["Method"]="CreateDropdown",["Options"]={["Name"]="Box Animation",["List"]={"Bounce"},["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Start Animation Speed",["Min"]=0,["Max"]=10,["Default"]=0.9,["Decimal"]=30,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="End Animation Speed",["Min"]=0,["Max"]=10,["Default"]=1.4,["Decimal"]=30,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateColorSlider",["Options"]={["Name"]="Target Color",["DefaultHue"]=0.6,["DefaultOpacity"]=0.5,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateColorSlider",["Options"]={["Name"]="Attack Color",["DefaultOpacity"]=0.5,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Target particles"},["Dynamic"]={}},{["Method"]="CreateTextBox",["Options"]={["Name"]="Texture",["Default"]="rbxassetid://14736249347",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateColorSlider",["Options"]={["Name"]="Color Begin",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateColorSlider",["Options"]={["Name"]="Color End",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Size",["Min"]=0,["Max"]=1,["Decimal"]=100,["Default"]=0.2,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Face target"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Custom Animation"},["Dynamic"]={}},{["Method"]="CreateDropdown",["Options"]={["Name"]="Animation Mode",["List"]={"Normal","Random"},["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Animation Speed",["Min"]=0,["Max"]=2,["Default"]=1,["Decimal"]=10,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="No Tween",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Limit to items",["Tooltip"]="Only attacks when the sword is held"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Swing only",["Tooltip"]="Only attacks while swinging manually"},["Dynamic"]={}}}})
     port.RegisterFeature({Name="AntiDeath",Category="Blatant",Tooltip="Uses selected mode when on a threshold"})
     port.RegisterFeature({Name="AntiVoidFlag",Category="Blatant",Tooltip="Controls AntiVoidFlag."})
     port.RegisterFeature({Name="CannonSpeed",Category="Blatant",Tooltip="Makes you go faster with cannon."})
@@ -37316,6 +37433,12 @@ return {["AntiDeath"]={{["Method"]="CreateDropdown",["Options"]={["Name"]="Mode"
     -- Normal/Random use the existing neutral pose; combat code remains unchanged.
     port.Libraries.auraanims={Normal={{CFrame=CFrame.identity,Time=.12}},Random={}}
     port.PublishOriginalAuraTarget=function(target)currentKaTarget=target and target.Character or nil end
+    port.GetKillauraHitRate=function()
+        local rate=tonumber(Killaura.Values["Hits per 10s"])or 36
+        if rate~=rate or math.abs(rate)==math.huge then rate=36 end
+        return math.clamp(rate,1,36)
+    end
+    port.CreateSelectedAuraRate=FWNoModules.CreateSelectedAuraRate
     local aliases={
         ["Attack range"]="Reach",["Max angle"]="Angle Check",["Target players"]="Target Players",
         ["Target NPCs"]="Target NPCs/Dummies",["Wall check"]="Wall Check",["Face target"]="Face Target",
@@ -49352,12 +49475,28 @@ Run(function()
 	
 	            local Attacked, SwingOnly, AttackedPool = {}, {}, {}
 	            local SwingCooldown, LastHit, ProjectileIndex = 0, 0, 1
+                local SelectedRateClock=vape.CreateSelectedAuraRate()
+                local LastRequestedHits=36
 	            (function()
 	                repeat
 	                    if vape.ThreadFix then
 	                        setthreadidentity(8)
 	                    end
 	
+                    local RequestedHits=vape.GetKillauraHitRate()
+                    local LimitedRate=RequestedHits<36
+                    if RequestedHits~=LastRequestedHits then
+                        SelectedRateClock:Reset()
+                        LockTarget,LockSent,LockStamp,LockSearch,LockOffset=0,0,0,true,nil
+                        LockSpace=HitregTiming.LockTick*17+HitregTiming.LockDrift
+                        table.clear(LockSends);table.clear(HitPending);table.clear(GhostPending)
+                        table.clear(TransitSamples);table.clear(TransitRecent)
+                        HitDeadline,TransitMin,ConfirmMin=0,nil,nil
+                        HitregTiming.Spread,HitregTiming.Peak,HitregTiming.PeakUntil=0,0,0
+                        GhostDelay,GhostHold,GhostStep,GhostCount,GhostWindow=0,0,0,0,0
+                        RetryAt,RetryUntil=0,0;SwingCooldown=0
+                        LastRequestedHits=RequestedHits
+                    end
 	                    local Sword, SwordMeta = nil, nil
 	                    table.clear(Attacked)
 	                    FrameCount += 1
@@ -49539,7 +49678,7 @@ Run(function()
 	                                if Tracked then
 	                                    Deadline = math.max(Deadline, math.min(HitDeadline, LastHit + HitDelay + HitregTiming.HoldCap))
 	                                end
-	                                local Locked: boolean = Stock and HighHitreg.Enabled and Hitreg.Value ~= "Burst" and LocalPlayer:GetNetworkPing() < HitregTiming.LockPing
+	                                local Locked: boolean = not LimitedRate and Stock and HighHitreg.Enabled and Hitreg.Value ~= "Burst" and LocalPlayer:GetNetworkPing() < HitregTiming.LockPing
 	                                if Locked then
 	                                    local Latest = LockSends[#LockSends]
 	                                    if Latest and not Latest.Done and os.clock() - LockSent > 0.25 + LockFrame * 2 then
@@ -49581,6 +49720,14 @@ Run(function()
 	                                        Waiting = true
 	                                    end
 	                                end
+                                    if LimitedRate then
+                                        -- Lower rates use one phase-preserving deadline, without the
+                                        -- high-mode lock/confirmation hold competing against that rate.
+                                        local RateDeadline,RateInterval=SelectedRateClock:Deadline(tick(),RequestedHits,math.max(HitBudget,AttackCooldown),math.min(FrameTime,FrameStep),LastHit)
+                                        HitDelay=RateInterval
+                                        Deadline=math.max(RateDeadline,tick()+GameCooldown)
+                                        Retry=false;Waiting=false
+                                    end
 	                                local Remaining: number = Deadline - tick()
 	                                if Precise and not Waiting and Remaining > 0 and Remaining < math.min(Locked and math.max(FrameTime, FrameStep) or math.min(FrameTime, FrameStep), 0.25) then
 	                                    local Finish: number = os.clock() + Remaining
@@ -49612,6 +49759,7 @@ Run(function()
 	                                    store.attackReachUpdate = tick() + 1
 	                                    SwingCooldown = Retry and SwingCooldown or math.max(SwingCooldown + HitDelay, tick() - (Stock and HighHitreg.Enabled and Hitreg.Value ~= "Burst" and math.min(FrameTime, HitDelay - HitFloor * SpeedScale) or 0))
 	                                    LastHit = tick()
+                                        if LimitedRate then SelectedRateClock:Commit(LastHit)end
 	                                    if Hitreg.Value == "Burst" then
 	                                        BurstShots += 1
 	                                        if BurstShots >= BurstHits.Value then
@@ -49926,16 +50074,7 @@ Run(function()
 	    Decimal = 100,
 	    Tooltip = "Seconds between swing animations, rolled fresh between the two values on every swing"
 	})
-	AttackSpeed = Killaura:CreateSlider({
-	    Name = "Attack speed",
-	    Min = 0,
-	    Max = 1,
-	    Decimal = 100,
-	    Default = 0,
-	    Suffix = function(Val: number)
-	        return Val == 1 and "second" or "seconds"
-	    end
-	})
+	AttackSpeed = {Value = 0} -- Hits per 10s controls the rate; preserve the original zero-delay 36 mode.
 	HighHitreg = Killaura:CreateToggle({
 	    Name = "High hitreg",
 	    Default = true,
@@ -66090,6 +66229,66 @@ function FWNoModules.BuildProfilesUI()
     local function report(ok, problem)
         if not ok then NotificationSystem.Notify("Profiles", tostring(problem), 4) end
     end
+    local shareRow=make("Frame",section,{Name="ShareProfile",Size=UDim2.new(1,0,0,32),BackgroundTransparency=1,LayoutOrder=2})
+    local export=control("TextButton",shareRow,"Export")
+    export.Name="ExportProfile";export.Size=UDim2.new(.5,-8,1,0);export.Position=UDim2.new(0,8,0,0)
+    local import=control("TextButton",shareRow,"Import")
+    import.Name="ImportProfile";import.Size=UDim2.new(.5,-8,1,0);import.Position=UDim2.new(.5,0,0,0)
+    local transfer
+    local function transferDialog(mode,text)
+        if not transfer then
+            local root=make("Frame",mainScreenUI,{Name="ProfileTransfer",Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Visible=false,Active=true,ZIndex=100001})
+            local panel=make("Frame",root,{Name="Panel",Size=UDim2.new(.9,0,.6,0),Position=UDim2.fromScale(.5,.5),AnchorPoint=Vector2.new(.5,.5),BackgroundColor3=Color3.fromRGB(9,9,10),BorderSizePixel=0})
+            uiCorner(panel,8)
+            make("UISizeConstraint",panel,{MaxSize=Vector2.new(520,340),MinSize=Vector2.new(200,180)})
+            local title=control("TextLabel",panel,"")
+            title.Size=UDim2.new(1,-52,0,32);title.Position=UDim2.new(0,12,0,0);title.TextXAlignment=Enum.TextXAlignment.Left
+            local close=control("TextButton",panel,"×")
+            close.Name="Close";close.Size=UDim2.fromOffset(32,32);close.Position=UDim2.new(1,-36,0,0)
+            local box=control("TextBox",panel,"")
+            box.Name="ProfileText";box.Size=UDim2.new(1,-24,1,-112);box.Position=UDim2.fromOffset(12,36)
+            box.ClearTextOnFocus=false;box.MultiLine=true;box.TextSize=12;box.TextWrapped=true
+            box.TextXAlignment=Enum.TextXAlignment.Left;box.TextYAlignment=Enum.TextYAlignment.Top
+            box.BackgroundColor3=Color3.fromRGB(19,19,23);box.BackgroundTransparency=0
+            local status=control("TextLabel",panel,"")
+            status.Name="Status";status.Size=UDim2.new(1,-24,0,34);status.Position=UDim2.new(0,12,1,-72)
+            status.TextSize=13;status.TextWrapped=true
+            local action=control("TextButton",panel,"Import")
+            action.Name="Apply";action.Size=UDim2.new(1,-24,0,30);action.Position=UDim2.new(0,12,1,-34)
+            transfer={Root=root,Title=title,Box=box,Status=status,Action=action}
+            FWNoModules.Connect(close.Activated,FWNoModules.Mobile.Activation(function()root.Visible=false;box:ReleaseFocus()end))
+            FWNoModules.Connect(action.Activated,FWNoModules.Mobile.Activation(function()
+                if transfer.Mode~="import"then root.Visible=false;box:ReleaseFocus();return end
+                local ok,problem=api.Import(box.Text)
+                if ok then
+                    root.Visible=false;box.Text="";box:ReleaseFocus()
+                    NotificationSystem.Notify("Profiles","Profile imported and selected.",3)
+                else status.Text=tostring(problem)end
+            end))
+        end
+        transfer.Mode=mode;transfer.Root.Visible=true;transfer.Box.Text=text or ""
+        transfer.Title.Text=mode=="import"and "Import profile"or "Copy profile"
+        transfer.Box.PlaceholderText=mode=="import"and "Paste your friend's exported profile here..."or ""
+        transfer.Status.Text=mode=="import"and "Creates a new profile. Your current profiles stay saved."or "Select and copy this text, then send it to your friend."
+        transfer.Action.Text=mode=="import"and "Import"or "Done"
+        transfer.Box:CaptureFocus()
+        if mode=="export"then transfer.Box.CursorPosition=#transfer.Box.Text+1;transfer.Box.SelectionStart=1 end
+    end
+    FWNoModules.Connect(export.Activated,FWNoModules.Mobile.Activation(function()
+        local ok,text=api.Export()
+        if not ok then report(false,text);return end
+        local clipboard=setclipboard or toclipboard
+        local copied=type(clipboard)=="function"and pcall(clipboard,text)
+        local path="Featherware_Profile_"..api.GetActive()..".txt"
+        local saved=type(writefile)=="function"and pcall(writefile,path,text)
+        if copied then
+            NotificationSystem.Notify("Profiles",saved and("Copied. A text copy is saved as "..path)or "Copied. Send the profile text to your friend.",5)
+        else transferDialog("export",text)end
+    end))
+    FWNoModules.Connect(import.Activated,FWNoModules.Mobile.Activation(function()
+        if not api.busy then transferDialog("import","")end
+    end))
+
     local function render()
         local present = {}
         for index, profile in ipairs(api.GetProfiles()) do
@@ -66115,7 +66314,7 @@ function FWNoModules.BuildProfilesUI()
                     report(api.Rename(id,row.edit.Text))
                 end)
             end
-            row.frame.LayoutOrder=index+1
+            row.frame.LayoutOrder=index+2
             row.select.Text="  "..profile.name
             row.select.TextTruncate=Enum.TextTruncate.AtEnd
             row.select.TextColor3=profile.id==api.GetActive() and Color3.fromRGB(94, 192, 114) or Color3.new(1,1,1)
