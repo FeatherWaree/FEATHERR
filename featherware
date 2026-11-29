@@ -8868,7 +8868,7 @@ end)
 
 LongJump = Movement:CreateButton("LongJump", nil, true)
 LongJump:CreateToggle("Fireball Jump", nil, false)
-LongJump:CreateToggle("Yuzi Jump", nil, false)
+LongJump:CreateToggle("Yuzi Jump", true, nil)
 
 Swim = Movement:CreateButton("Swim", nil, true)
 
@@ -15503,60 +15503,136 @@ end)
 AutoKaliyah:CreateSlider("Punch Range", 1, 1000, 15, function(val)
 	kaliyahSettings.punchRange = math.floor(val)
 end, 1)
-AutoToxic.Callbacks.OnToggle = function(state)
-	loops["auto toxic"] = state
+function FWNoModules.CreateAutoChat(deps)
+    local api={queue={},damage=setmetatable({},{__mode="k"}),deaths=setmetatable({},{__mode="k"}),sent=setmetatable({},{__mode="k"})}
+    local running=false
+    local worker
+    local nextSend=0
+    local defaults={Kill="Featherware On Top, {username}!",Bed="Imagine losing your bed, {display}!",Win="Featherware wins again!"}
+    function api.Stop()
+        if worker then pcall(deps.Cancel,worker);worker=nil end
+        running=false;table.clear(api.queue);table.clear(api.damage);table.clear(api.deaths);table.clear(api.sent)
+    end
+    function api.Start()running=false;worker=nil end
+    local function pump()
+        if running or not deps.Enabled()then return end
+        running=true
+        worker=deps.Spawn(function()
+            while deps.Enabled()and #api.queue>0 do
+                local remaining=nextSend-deps.Clock()
+                if remaining>0 then deps.Wait(remaining)end
+                if not deps.Enabled()then break end
+                local message=table.remove(api.queue,1)
+                local ok,problem=pcall(deps.Send,message)
+                nextSend=deps.Clock()+2.5
+                if not ok and deps.Warn then deps.Warn("Auto Toxic could not send chat: "..tostring(problem))end
+            end
+            worker=nil;running=false
+        end)
+    end
+    function api.Queue(kind,victim,fallback)
+        if not deps.Enabled()or not deps.Values()["Upon "..(kind=="Bed"and "Bed Break"or kind)]then return end
+        local text=deps.Values()[kind.." Message"]
+        if type(text)~="string"or not text:match("%S")then text=defaults[kind]end
+        if not text then return end
+        local user=victim and victim.Name or fallback or "everyone"
+        local display=victim and victim.DisplayName or fallback or "everyone"
+        text=text:gsub("{username}",function()return user end):gsub("{user}",function()return user end)
+            :gsub("{displayname}",function()return display end):gsub("{display}",function()return display end)
+        if #api.queue<24 then api.queue[#api.queue+1]=text;pump()end
+    end
+    function api.Death(data)
+        if not deps.Enabled()or type(data)~="table"then return end
+        local victim=data.entityInstance
+        if not victim or api.sent[victim]then return end
+        local now=deps.Clock();api.deaths[victim]=now
+        local attacker=data.fromEntity
+        local recent=api.damage[victim]
+        if not attacker and recent and now-recent.at<=2 then attacker=recent.attacker end
+        if deps.PlayerOf(attacker)==deps.Player then
+            api.sent[victim]=true
+            api.Queue("Kill",deps.PlayerOf(victim),victim.Name or "player")
+        end
+    end
+    function api.Damage(data)
+        if not deps.Enabled()or type(data)~="table"or not data.entityInstance then return end
+        local victim=data.entityInstance
+        api.damage[victim]={attacker=data.fromEntity,at=deps.Clock()}
+        if deps.IsDead(victim)or(api.deaths[victim]and deps.Clock()-api.deaths[victim]<.5)then api.Death(data)end
+    end
+    return api
 end
 
-local function processChatQueue()
-	if queueActive then return end
-	queueActive = true
-
-	task.spawn(function()
-		-- Safe evaluation using standard loops to prevent memory locks
-		while #chatQueue > 0 do
-			local messageToSend = table.remove(chatQueue, 1)
-
-			if messageToSend and messageToSend ~= "" then
-				local TextChatService = game:GetService("TextChatService")
-				if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
-					local rbxGeneral = TextChatService:FindFirstChild("TextChannels") and TextChatService.TextChannels:FindFirstChild("RBXGeneral")
-					if rbxGeneral then
-						rbxGeneral:SendAsync(messageToSend)
-					end
-				else
-					-- FIXED: Re-written cleanly to remove hidden invalid formatting characters
-					local chatEvents = G.Services.RS:FindFirstChild("DefaultChatSystemChatEvents")
-					local sayMessageRequest = chatEvents and chatEvents:FindFirstChild("SayMessageRequest")
-					if sayMessageRequest then
-						sayMessageRequest:FireServer(messageToSend, "All")
-					end
-				end
-			end
-
-			task.wait(2.5)
-		end
-		queueActive = false
-	end)
+FWNoModules.AutoChat=FWNoModules.CreateAutoChat({
+    Enabled=function()return FWNoModules.Runtime.active and loops["auto toxic"]==true end,
+    Values=function()return AutoToxic.Values end,Player=Player,Clock=os.clock,
+    PlayerOf=function(value)
+        if typeof(value)=="Instance"then
+            if value:IsA("Player")then return value end
+            if value:IsA("Model")then return Players:GetPlayerFromCharacter(value)end
+        elseif type(value)=="string"then return Players:FindFirstChild(value)end
+    end,
+    IsDead=function(model)if typeof(model)~="Instance"then return false end;local humanoid=model:FindFirstChildOfClass("Humanoid");return humanoid and humanoid.Health<=0 end,
+    Spawn=task.defer,Wait=task.wait,Cancel=task.cancel,Warn=warn,
+    Send=function(message)
+        local chat=game:GetService("TextChatService")
+        if chat.ChatVersion==Enum.ChatVersion.TextChatService then
+            local config=chat:FindFirstChildOfClass("ChatInputBarConfiguration")or chat:FindFirstChild("ChatInputBarConfiguration")
+            local channels=chat:FindFirstChild("TextChannels")
+            local channel=config and config.TargetTextChannel or channels and channels:FindFirstChild("RBXGeneral")
+            if not channel then error("No chat channel is ready.")end
+            channel:SendAsync(message)
+        else
+            local folder=G.Services.RS:FindFirstChild("DefaultChatSystemChatEvents")
+            local remote=folder and folder:FindFirstChild("SayMessageRequest")
+            if not remote then error("No chat channel is ready.")end
+            remote:FireServer(message,"All")
+        end
+    end,
+})
+FWNoModules.OnCleanup(FWNoModules.AutoChat.Stop)
+FWNoModules.AutoChatConnections={}
+function FWNoModules.StopAutoChatFeedback()
+    for _,connection in ipairs(FWNoModules.AutoChatConnections)do
+        if type(connection)=="function"then pcall(connection)else pcall(function()connection:Disconnect()end)end
+    end
+    table.clear(FWNoModules.AutoChatConnections)
+end
+function FWNoModules.StartAutoChatFeedback()
+    FWNoModules.StopAutoChatFeedback()
+    local legacy=NetRemotes and NetRemotes:FindFirstChild("EntityDeathEvent")
+    if legacy and legacy:IsA("RemoteEvent")then
+        FWNoModules.AutoChatConnections[#FWNoModules.AutoChatConnections+1]=FWNoModules.Connect(legacy.OnClientEvent,FWNoModules.AutoChat.Death)
+    end
+    task.spawn(function()
+        local scripts=Player:FindFirstChild("PlayerScripts")
+        local ts=scripts and scripts:FindFirstChild("TS")
+        local lib=ts and ts:FindFirstChild("lib")
+        local module=lib and lib:FindFirstChild("network")
+        if not module then return end
+        local ok,network=pcall(require,module)
+        if not ok or not loops["auto toxic"]or not FWNoModules.Runtime.active then return end
+        local event=network.EntityDamageEventZap
+        if event and type(event.On)=="function"then
+            local attached,connection=pcall(event.On,function(victim,damage,kind,position,attacker)
+                FWNoModules.AutoChat.Damage({entityInstance=victim,damage=damage,damageType=kind,fromEntity=attacker})
+            end)
+            if attached and connection then FWNoModules.AutoChatConnections[#FWNoModules.AutoChatConnections+1]=connection end
+        end
+    end)
+end
+FWNoModules.OnCleanup(FWNoModules.StopAutoChatFeedback)
+AutoToxic.Callbacks.OnToggle=function(state)
+    loops["auto toxic"]=state
+    if state then FWNoModules.AutoChat.Start();FWNoModules.StartAutoChatFeedback()
+    else FWNoModules.AutoChat.Stop();FWNoModules.StopAutoChatFeedback()end
+end
+local function queueLocalChat(rawMessage,victim,fallback,kind)
+    FWNoModules.AutoChat.Queue(kind or "Kill",victim,fallback)
 end
 
-local function queueLocalChat(rawMessage, victimPlayer, fallbackString)
-	if not rawMessage or rawMessage == "" then return end
 
-	local uName = victimPlayer and victimPlayer.Name or (fallbackString or "everyone")
-	local dName = victimPlayer and victimPlayer.DisplayName or (fallbackString or "everyone")
-
-	local formatted = rawMessage
-	formatted = string.gsub(formatted, "{username}", uName)
-	formatted = string.gsub(formatted, "{user}", uName)
-	formatted = string.gsub(formatted, "{displayname}", dName)
-	formatted = string.gsub(formatted, "{display}", dName)
-
-	table.insert(chatQueue, formatted)
-	processChatQueue()
-end
-
-
-FWNoModules.Connect(matchEndEvent.OnClientEvent, function()
+FWNoModules.Connect(matchEndEvent.OnClientEvent, function(data)
 	if loops["auto queue"] then
 		if G.Services.Workspace:GetAttribute("QueueType") then
 			task.wait(AutoQueue.Values["Delay"] or 0.1)
@@ -15571,27 +15647,14 @@ FWNoModules.Connect(matchEndEvent.OnClientEvent, function()
 
 	if loops["auto toxic"] and AutoToxic.Values["Upon Win"] then
 		local msg = AutoToxic.Values["Win Message"] or "Featherware wins again!"
-		queueLocalChat(msg, nil, "losers")
+        local myTeam=Player:GetAttribute("Team")
+        if ClientStore then pcall(function()local value=ClientStore:getState().Game.myTeam;if value then myTeam=value.id end end)end
+        local winner=type(data)=="table"and data.winningTeamId
+        if winner==nil or Player.Neutral or tostring(winner)==tostring(myTeam)then queueLocalChat(msg,nil,"everyone","Win")end
 	end
 end)
 
-FWNoModules.Connect(DeathEvent.OnClientEvent, function(data)
-	if not data then return end
-
-	local killer = data.fromEntity
-	if not killer then return end
-	local killerName = tostring(killer)
-
-	if killerName == Player.Name or killerName == Player.DisplayName then
-		if loops["auto toxic"] and AutoToxic.Values["Upon Kill"] then
-			local victimEntity = data.entityInstance
-			local victimPlayer = victimEntity and G.Services.Players:GetPlayerFromCharacter(victimEntity)
-
-			local msg = AutoToxic.Values["Kill Message"] or "Featherware On Top, {username}!"
-			queueLocalChat(msg, victimPlayer, victimEntity and victimEntity.Name or "him")
-		end
-	end
-end)
+FWNoModules.Connect(DeathEvent.OnClientEvent,FWNoModules.AutoChat.Death)
 
 FWNoModules.Connect(BedBreakEvent.OnClientEvent, function(data)
 	if not data then return end
@@ -15613,9 +15676,10 @@ FWNoModules.Connect(BedBreakEvent.OnClientEvent, function(data)
 			local victimPlayer = nil
 			local fallbackName = "nice bed"
 
-			if data.team then
-				local teamStr = string.lower(tostring(data.team))
-				fallbackName = tostring(data.team) .. " Team"
+            local brokenTeam=data.brokenBedTeam and(data.brokenBedTeam.id or data.brokenBedTeam.name)or data.team
+            if brokenTeam then
+                local teamStr=string.lower(tostring(brokenTeam))
+                fallbackName=tostring(brokenTeam).." Team"
 
 				local matchingOpponents = {}
 				local allPlayers = G.Services.Players:GetPlayers()
@@ -15636,345 +15700,295 @@ FWNoModules.Connect(BedBreakEvent.OnClientEvent, function(data)
 			end
 
 			local msg = AutoToxic.Values["Bed Message"] or "Imagine losing your bed, {display}!"
-			queueLocalChat(msg, victimPlayer, fallbackName)
+			queueLocalChat(msg,victimPlayer,fallbackName,"Bed")
 		end
 	end
 end)
 
-local function getCurrencyAmount(currencyName)
-	local inv = FWNoModules.GetPrivateInventory(Player.Name)
-	if not inv then return 0 end
-
-	local currencyItem = inv:FindFirstChild(currencyName)
-	if currencyItem then
-		return currencyItem:GetAttribute("Amount") or 0
-	end
-	return 0
+function FWNoModules.CreateAutoBuyer(deps)
+    local api={nextRequest=0,attempts={}}
+    local generation=0
+    local worker
+    local swordChain={"wood_sword","stone_sword","iron_sword","diamond_sword","emerald_sword"}
+    local daoChain={"wood_dao","stone_dao","iron_dao","diamond_dao","emerald_dao"}
+    local armorChain={"leather_chestplate","iron_chestplate","diamond_chestplate","emerald_chestplate"}
+    local function contains(list,value)return type(list)=="table"and table.find(list,value)~=nil end
+    local function amount(ctx,name)return tonumber(ctx.items[name]and ctx.items[name].amount)or 0 end
+    local function owned(ctx,name)return ctx.items[name]~=nil end
+    local function kitMatches(ctx,list)
+        if type(list)~="table"then return false end
+        for _,kit in ipairs(list)do if ctx.kits[kit]then return true end end
+        return false
+    end
+    local function allowed(ctx,item)
+        if type(item)~="table"or type(item.itemType)~="string"or type(item.price)~="number"or item.price<0 or type(item.currency)~="string"then return false end
+        if item.disabled or item.lockedByForge or contains(item.disabledInQueue,ctx.queue)or kitMatches(ctx,item.ignoredByKit)then return false end
+        if type(item.requiresKit)=="table"and #item.requiresKit>0 and not kitMatches(ctx,item.requiresKit)then return false end
+        if item.requireAttribute and item.requireAttribute~=""and not ctx.attribute(item.requireAttribute)then return false end
+        if item.ignoreAttribute and item.ignoreAttribute~=""and ctx.attribute(item.ignoreAttribute)then return false end
+        local required=item.require and item.require.teamUpgrade
+        if required and (ctx.upgrades[required.upgradeId]or -1)<required.lowestTierIndex then return false end
+        return true
+    end
+    local function best(ctx,chain)
+        local current=0
+        for index,name in ipairs(chain)do if owned(ctx,name)then current=index end end
+        local selected,reserve
+        for index=current+1,#chain do
+            local item=ctx.offer(chain[index])
+            if allowed(ctx,item)then
+                if item.requireInInventoryToTierUp and index>1 and not owned(ctx,chain[index-1])then break end
+                if not reserve and item.currency=="iron"then reserve=item.price end
+                if amount(ctx,item.currency)>=item.price then selected=item end
+                if item.nextTier then break end
+            end
+        end
+        return selected,reserve
+    end
+    function api.Plan(ctx,options)
+        if not ctx or not ctx.alive then return nil end
+        local reservedIron=0
+        if options["Auto Upgrade Swords"]and ctx.itemShop then
+            local yuzi=ctx.kits.dasher or ctx.kits.yuzi
+            for _,name in ipairs(daoChain)do if owned(ctx,name)then yuzi=true;break end end
+            local superior=owned(ctx,"rageblade")or owned(ctx,"rage_blade")or owned(ctx,"void_sword")
+            if not superior then
+                local item,reserve=best(ctx,yuzi and daoChain or swordChain)
+                if item then return{item=item,kind="sword",shopId=ctx.itemShop}end
+                reservedIron=math.max(reservedIron,reserve or 0)
+            end
+        end
+        if options["Auto Upgrade Armor"]and ctx.itemShop then
+            local item,reserve=best(ctx,armorChain)
+            if item then return{item=item,kind="armor",shopId=ctx.itemShop}end
+            reservedIron=math.max(reservedIron,reserve or 0)
+        end
+        if options["Auto Team Upgrades"]and ctx.upgradeShop then
+            for _,id in ipairs({"ARMOR","DAMAGE"})do
+                local meta=ctx.teamMeta and ctx.teamMeta[id]
+                local index=(ctx.upgrades[id]or 0)+1
+                local tier=meta and meta.tiers and meta.tiers[index]
+                if meta and tier and not contains(meta.disabledInQueue,ctx.queue)and(not tier.availableOnlyInQueue or contains(tier.availableOnlyInQueue,ctx.queue))then
+                    if amount(ctx,"diamond")>=(tonumber(tier.cost)or math.huge)then
+                        return{kind="team",id=id,price=tier.cost,currency="diamond",tier=index}
+                    end
+                elseif not meta and amount(ctx,"diamond")>=4 then
+                    -- Older builds do not expose metadata. Let the server validate,
+                    -- once per observed currency/upgrade state rather than polling RPCs.
+                    local signature=id..":"..amount(ctx,"diamond")..":"..tostring(ctx.upgrades[id])
+                    if not api.attempts[signature]then return{kind="team",id=id,signature=signature}end
+                end
+            end
+        end
+        if options["Auto Buy Wool"]and ctx.itemShop then
+            local item=ctx.offer("wool_white")
+            if allowed(ctx,item)and amount(ctx,item.currency)>=item.price+(item.currency=="iron"and reservedIron or 0)then
+                return{item=item,kind="wool",shopId=ctx.itemShop}
+            end
+        end
+    end
+    function api.Stop()
+        generation+=1
+        if worker then pcall(deps.Cancel,worker);worker=nil end
+    end
+    function api.Start()
+        api.Stop();local token=generation
+        local function active()return generation==token and deps.Enabled()end
+        worker=deps.Spawn(function()
+            while active()do
+                local options=deps.Options()
+                local wanted=options["Auto Buy Wool"]or options["Auto Upgrade Swords"]or options["Auto Upgrade Armor"]or options["Auto Team Upgrades"]
+                local ok,ctx
+                if wanted and deps.Clock()>=api.nextRequest then ok,ctx=pcall(deps.Context)end
+                if ok and ctx then
+                    local planned,plan=pcall(api.Plan,ctx,options)
+                    if not planned then plan=nil end
+                    if plan then
+                        api.nextRequest=deps.Clock()+.3
+                        if plan.signature then api.attempts[plan.signature]=true end
+                        local sent,result=pcall(deps.Purchase,plan)
+                        if not active()then return end
+                        if sent and result~=false and result~=nil then
+                            if deps.Equip then pcall(deps.Equip,plan,active)end
+                            api.nextRequest=deps.Clock()+.3
+                        else api.nextRequest=deps.Clock()+1 end
+                    end
+                end
+                deps.Wait(.2)
+            end
+            worker=nil
+        end)
+    end
+    return api
 end
 
-local swordProgression = {
-	{ item = "stone_sword", price = 20, currency = "iron", next = "iron_sword", prev = nil, tier = 1 },
-	{ item = "iron_sword", price = 70, currency = "iron", next = "diamond_sword", prev = "stone_sword", tier = 2 },
-	{ item = "diamond_sword", price = 4, currency = "emerald", next = "emerald_sword", prev = "iron_sword", tier = 3 },
-	{ item = "emerald_sword", price = 20, currency = "emerald", next = nil, prev = "diamond_sword", tier = 4 }
-}
-
-local armorProgression = {
-	{ item = "leather_chestplate", price = 50, currency = "iron", tier = 1, slots = {"leather_helmet","leather_chestplate","leather_boots"} },
-	{ item = "iron_chestplate", price = 120, currency = "iron", tier = 2, slots = {"iron_helmet","iron_chestplate","iron_boots"} },
-	{ item = "diamond_chestplate", price = 6, currency = "emerald", tier = 3, slots = {"diamond_helmet","diamond_chestplate","diamond_boots"} },
-	{ item = "emerald_chestplate", price = 40, currency = "emerald", tier = 4, slots = {"emerald_helmet","emerald_chestplate","emerald_boots"} }
-}
-
-
-local pending = {
-	wool = false,
-	sword = false,
-	armor = false,
-	team = false
-}
-
-
-local autoBuyThread
-local cachedInventory
-
-
-local function updateInventory()
-	cachedInventory = FWNoModules.GetPrivateInventory(Player.Name)
-end
-
-
-updateInventory()
-
-
-local function getSwordTier(inv)
-
-	local tier = 0
-
-	for _, sword in ipairs(swordProgression) do
-		if inv:FindFirstChild(sword.item) then
-			tier = math.max(tier, sword.tier)
-		end
-	end
-
-	return tier
-end
-
-
-local function getArmorTier(inv)
-
-	local tier = 0
-
-	for _, armor in ipairs(armorProgression) do
-		if inv:FindFirstChild(armor.item) then
-			tier = math.max(tier, armor.tier)
-		end
-	end
-
-	return tier
-end
-
-
-local function buyItem(data)
-
-	task.spawn(function()
-
-		pcall(function()
-
-			PurchaseItem:InvokeServer({
-				shopItem = data,
-				shopId = "1_item_shop"
-			})
-
-		end)
-
-	end)
-
-end
-
-
-AutoBuy.Callbacks.OnToggle = function(state)
-
-	loops["auto buy"] = state
-
-
-	if autoBuyThread then
-		task.cancel(autoBuyThread)
-		autoBuyThread = nil
-	end
-
-
-	if not state then return end
-
-
-	autoBuyThread = task.spawn(function()
-
-		while loops["auto buy"] do
-
-
-			updateInventory()
-			local inv = cachedInventory
-
-			if inv then
-
-
-				-- WOOL
-
-				if AutoBuy.Values["Auto Buy Wool"]
-					and not pending.wool
-					and getCurrencyAmount("iron") >= 8 then
-
-
-					pending.wool = true
-
-
-					buyItem({
-						currency = "iron",
-						itemType = "wool_white",
-						amount = 16,
-						price = 8,
-						disabledInQueue = {"mine_wars"},
-						category = "Blocks"
-					})
-
-
-					task.delay(0.2,function()
-						pending.wool = false
-					end)
-
-				end
-
-
-				-- SWORD
-
-
-				if AutoBuy.Values["Auto Upgrade Swords"]
-					and not pending.sword then
-
-
-					local currentTier = getSwordTier(inv)
-
-
-					for _,tier in ipairs(swordProgression) do
-
-
-						if tier.tier > currentTier
-							and getCurrencyAmount(tier.currency) >= tier.price then
-
-
-							pending.sword = true
-
-
-							task.spawn(function()
-
-
-								pcall(function()
-
-									PurchaseItem:InvokeServer({
-										shopItem = {
-											lockAfterPurchase = true,
-											itemType = tier.item,
-											price = tier.price,
-											requireInInventoryToTierUp = true,
-											nextTier = tier.next,
-											currency = tier.currency,
-											amount = 1,
-											category = "Combat",
-											superiorItems = tier.next and {tier.next} or nil,
-											disabledInQueue = {"tnt_wars"},
-											spawnWithItems = {tier.item},
-											ignoredByKit = {"barbarian","dasher","tinker"}
-										},
-
-										shopId = "1_item_shop"
-									})
-
-
-									local sword = inv:WaitForChild(tier.item,1.5)
-
-									if sword then
-										SetInvItem:InvokeServer({
-											hand = sword
-										})
-									end
-
-								end)
-
-
-								task.wait(0.2)
-								pending.sword = false
-
-							end)
-
-
-							break
-						end
-					end
-				end
-
-
-				-- ARMOR
-
-
-				if AutoBuy.Values["Auto Upgrade Armor"]
-					and not pending.armor then
-
-
-					local currentTier = getArmorTier(inv)
-
-
-					for _,tier in ipairs(armorProgression) do
-
-
-						if tier.tier > currentTier
-							and getCurrencyAmount(tier.currency) >= tier.price then
-
-
-							pending.armor = true
-
-
-							task.spawn(function()
-
-
-								pcall(function()
-
-									PurchaseItem:InvokeServer({
-										shopItem = {
-											lockAfterPurchase = true,
-											itemType = tier.item,
-											price = tier.price,
-											currency = tier.currency,
-											amount = 1,
-											category = "Combat",
-											ignoredByKit = {"tinker","void_knight"},
-											spawnWithItems = tier.slots
-										},
-
-										shopId = "1_item_shop"
-									})
-
-
-									for index,name in ipairs(tier.slots) do
-
-										local piece = inv:WaitForChild(name,1.5)
-
-										if piece then
-											SetArmorInvItem:InvokeServer({
-												item = piece,
-												armorSlot = index - 1
-											})
-										end
-
-									end
-
-								end)
-
-
-								task.wait(0.5)
-								pending.armor = false
-
-
-							end)
-
-
-							break
-						end
-					end
-				end
-
-
-				-- TEAM UPGRADES
-
-
-				if AutoBuy.Values["Auto Team Upgrades"]
-					and not pending.team then
-
-
-					local diamonds = getCurrencyAmount("diamond")
-
-
-					if diamonds >= 4 then
-
-
-						pending.team = true
-
-
-						task.spawn(function()
-
-
-							pcall(function()
-
-								if diamonds >= 4 then
-									TeamUpgrade:InvokeServer("ARMOR")
-								end
-
-								if diamonds >= 5 then
-									TeamUpgrade:InvokeServer("DAMAGE")
-								end
-
-							end)
-
-
-							task.wait(0.5)
-							pending.team = false
-
-
-						end)
-
-					end
-
-				end
-
-
-			end
-
-
-			task.wait(0.05)
-
-		end
-
-	end)
-
+-- Keep the respawn callback compatible; inventory is resolved fresh for each purchase.
+local function updateInventory()return FWNoModules.GetPrivateInventory(Player.Name)end
+do
+    local modules={}
+    local nextLoad=0
+    local function find(root,path)
+        for _,name in ipairs(path)do root=root and root:FindFirstChild(name)end
+        return root
+    end
+    local function loadModule(path)
+        local object=find(G.Services.RS,path)
+        if not object then return nil end
+        local ok,value=pcall(require,object)
+        if ok then return value end
+    end
+    local function resolve()
+        if os.clock()<nextLoad then return end
+        nextLoad=os.clock()+1
+        if not modules.override then
+            local value=loadModule({"TS","games","bedwars","shop","bedwars-shop-override"})
+            if value and value.getBedwarsShopOverrides then modules.override=pcall(value.getBedwarsShopOverrides)end
+        end
+        if not modules.shop then
+            local value=loadModule({"TS","games","bedwars","shop","bedwars-shop"})
+            modules.shop=value and value.BedwarsShop or bedwarsShop
+        end
+        if not modules.inventory then
+            local value=loadModule({"TS","inventory","inventory-util"})
+            modules.inventory=value and value.InventoryUtil
+        end
+        if not modules.teamMeta then
+            local value=loadModule({"TS","games","bedwars","team-upgrade","team-upgrade-meta"})
+            if value then
+                modules.teamMeta=value.TeamUpgradeMeta
+                local getter=getupvalue or(debug and debug.getupvalue)
+                if not modules.teamMeta and type(getter)=="function"and value.getTeamUpgradeMetaForQueue then
+                    local ok,a,b=pcall(getter,value.getTeamUpgradeMetaForQueue,2)
+                    local candidate=ok and(type(a)=="table"and a or type(b)=="table"and b)
+                    if candidate and(candidate.ARMOR or candidate.DAMAGE)then modules.teamMeta=candidate end
+                end
+            end
+        end
+    end
+    local function inventorySnapshot()
+        local items={}
+        local function add(name,amount,tool)
+            if type(name)~="string"or name=="empty"then return end
+            local existing=items[name]
+            items[name]={amount=tonumber(amount)or existing and existing.amount or 1,tool=tool or existing and existing.tool}
+        end
+        if modules.inventory and modules.inventory.getInventory then
+            local ok,data=pcall(modules.inventory.getInventory,Player)
+            if ok and type(data)=="table"then
+                for _,item in pairs(data.items or{})do if type(item)=="table"then add(item.itemType,item.amount,item.tool)end end
+                for _,item in pairs(data.armor or{})do
+                    if typeof(item)=="Instance"then add(item.Name,1,item)
+                    elseif type(item)=="table"then add(item.itemType,1,item.tool)
+                    elseif type(item)=="string"then add(item,1)end
+                end
+            end
+        end
+        local inv=FWNoModules.GetPrivateInventory(Player)
+        if inv then for _,item in ipairs(inv:GetChildren())do add(item.Name,item:GetAttribute("Amount"),item)end end
+        local character=Player.Character
+        if character then
+            for _,name in ipairs({"HandInvItem","ArmorInvItem_0","ArmorInvItem_1","ArmorInvItem_2"})do
+                local holder=character:FindFirstChild(name);local item=holder and holder.Value
+                if typeof(item)=="Instance"then add(item.Name,item:GetAttribute("Amount"),item)
+                elseif type(item)=="string"then add(item,1)end
+            end
+        end
+        return items
+    end
+    local function shopIds(root)
+        local collection=G.Services.CS or game:GetService("CollectionService")
+        local shops={}
+        for _,tag in ipairs({"BedwarsItemShop","TeamUpgradeShopkeeper"})do
+            local nearest=20
+            for _,object in ipairs(collection:GetTagged(tag))do
+                local part=object:IsA("BasePart")and object or object:IsA("Model")and(object.PrimaryPart or object:FindFirstChildWhichIsA("BasePart",true))
+                if part then
+                    local distance=(part.Position-root.Position).Magnitude
+                    if distance<=nearest then nearest=distance;shops[tag]=object.Name end
+                end
+            end
+        end
+        return shops.BedwarsItemShop,shops.TeamUpgradeShopkeeper
+    end
+    local function context()
+        local character=Player.Character
+        local root=character and character:FindFirstChild("HumanoidRootPart")
+        local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+        if not root or not humanoid or humanoid.Health<=0 then return nil end
+        resolve()
+        if not modules.shop or type(modules.shop.getShopItem)~="function"then return nil end
+        local itemShop,upgradeShop=shopIds(root)
+        if not itemShop and not upgradeShop then return nil end
+        local kits={}
+        for _,attribute in ipairs({"PlayingAsKit","PlayingAsKits","Kit"})do
+            local value=Player:GetAttribute(attribute)
+            if type(value)=="string"then
+                kits[value]=true
+                for name in value:gmatch('[%w_]+')do kits[name]=true end
+            end
+        end
+        local upgrades={}
+        local queue=G.Services.Workspace:GetAttribute("QueueType")
+        if ClientStore then
+            pcall(function()
+                local state=ClientStore:getState()
+                queue=state.Game and state.Game.queueType or queue
+                local data=state.Bedwars and state.Bedwars.teamUpgrades or{}
+                local team=Player:GetAttribute("Team")
+                upgrades=data[team]or data[tostring(team)]or data
+            end)
+        end
+        return{alive=true,items=inventorySnapshot(),kits=kits,upgrades=upgrades,teamMeta=modules.teamMeta,
+            queue=queue,itemShop=itemShop,upgradeShop=upgradeShop,
+            attribute=function(name)return Player:GetAttribute(name)end,
+            offer=function(name)
+                local ok,item=pcall(modules.shop.getShopItem,name,Player,{shopId=itemShop})
+                return ok and item or nil
+            end,
+        }
+    end
+    local function equip(plan,active)
+        if plan.kind~="sword"and plan.kind~="armor"then return end
+        local deadline=os.clock()+1.5
+        local equipped={}
+        repeat
+            if not active()then return end
+            local items=inventorySnapshot()
+            if plan.kind=="sword"then
+                local item=items[plan.item.itemType]
+                if item and item.tool then SetInvItem:InvokeServer({hand=item.tool});return end
+            else
+                local complete=true
+                local names=plan.item.spawnWithItems
+                if type(names)~="table"or #names==0 then names={plan.item.itemType}end
+                for _,name in ipairs(names)do
+                    if not active()then return end
+                    local item=items[name]
+                    local slot=name:find("helmet",1,true)and 0 or name:find("boots",1,true)and 2 or name:find("chestplate",1,true)and 1
+                    if slot and not equipped[name]then
+                        if item and item.tool then SetArmorInvItem:InvokeServer({item=item.tool,armorSlot=slot});equipped[name]=true
+                        else complete=false end
+                    end
+                end
+                if complete then return end
+            end
+            task.wait(.05)
+        until os.clock()>=deadline
+    end
+    FWNoModules.AutoBuyer=FWNoModules.CreateAutoBuyer({
+        Enabled=function()return FWNoModules.Runtime.active and loops["auto buy"]end,
+        Options=function()return AutoBuy.Values end,Clock=os.clock,Context=context,
+        Spawn=task.defer,Cancel=task.cancel,Wait=task.wait,Equip=equip,
+        Purchase=function(plan)
+            if plan.kind=="team"then return TeamUpgrade:InvokeServer(plan.id)end
+            return PurchaseItem:InvokeServer({shopItem=plan.item,shopId=plan.shopId})
+        end,
+    })
+    FWNoModules.OnCleanup(FWNoModules.AutoBuyer.Stop)
+    AutoBuy.Callbacks.OnToggle=function(state)
+        loops["auto buy"]=state
+        if state then FWNoModules.AutoBuyer.Start()else FWNoModules.AutoBuyer.Stop()end
+    end
 end
 
 
@@ -17682,93 +17696,100 @@ function getShotGUID()
 	return game:GetService("HttpService"):GenerateGUID(false)
 end
 
+function FWNoModules.TryYuziLongJump(character,root,active)
+    if not LongJump.Values["Yuzi Jump"]then return false end
+    local ranks={wood_dao=1,stone_dao=2,iron_dao=3,diamond_dao=4,emerald_dao=5}
+    local hand=character:FindFirstChild("HandInvItem")
+    local held=hand and hand.Value
+    local heldName=typeof(held)=="Instance"and held.Name or type(held)=="string"and held or ""
+    local inventory=FWNoModules.GetPrivateInventory(Player)
+    local dao=ranks[heldName]and held or nil
+    if not dao and inventory then
+        local rank=0
+        for _,item in ipairs(inventory:GetChildren())do if (ranks[item.Name]or 0)>rank then dao=item;rank=ranks[item.Name]end end
+    end
+    if not dao then return false end
+    local name=typeof(dao)=="Instance"and dao.Name or tostring(dao)
+    if heldName~=name then
+        local equip=NetRemotes and NetRemotes:FindFirstChild("SetInvItem")
+        if not equip then return false end
+        local ok,result=pcall(equip.InvokeServer,equip,{hand=dao})
+        if not ok or result==false then return false end
+        task.wait(.1)
+    end
+    while active()and Player.Character==character and (character:GetAttribute("CanDashNext")or 0)>G.Services.Workspace:GetServerTimeNow()do task.wait(.05)end
+    if not active()or Player.Character~=character or not root.Parent then return false end
+    local folder=G.Services.RS:FindFirstChild("events-@easy-games/game-core:shared/game-core-networking@getEvents.Events")
+    local remote=folder and folder:FindFirstChild("useAbility")
+    if not remote then return false end
+    local ok=pcall(remote.FireServer,remote,"dash",{direction=root.CFrame.LookVector,origin=root.Position,weapon=name})
+    if ok then task.wait(.07)end
+    return ok
+end
+
 LongJump.Callbacks.OnToggle = function(state)
 	loops["long jump"] = state
+    FWNoModules.LongJumpGeneration=(FWNoModules.LongJumpGeneration or 0)+1
+    local generation=FWNoModules.LongJumpGeneration
+    local function active()return FWNoModules.Runtime.active and loops["long jump"]and generation==FWNoModules.LongJumpGeneration end
 
 	if state then
 		task.spawn(function()
-			character = Players.LocalPlayer.Character
-			localRootPart = character and character:FindFirstChild("HumanoidRootPart")
+			local character = Players.LocalPlayer.Character
+			local localRootPart = character and character:FindFirstChild("HumanoidRootPart")
 
 			if localRootPart then
-				replicatedStorage = G.Services.RS
-				netManaged = replicatedStorage:WaitForChild("rbxts_include")
+				local replicatedStorage = G.Services.RS
+				local netManaged = replicatedStorage:WaitForChild("rbxts_include")
 					:WaitForChild("node_modules")
 					:WaitForChild("@rbxts")
 					:WaitForChild("net")
 					:WaitForChild("out")
 					:WaitForChild("_NetManaged")
 
-				GLIDE_SPEED = 75
-				UPWARD_LIFT = 7
+				local GLIDE_SPEED = 75
+				local UPWARD_LIFT = 7
 
 				if not originalGravity then
 					originalGravity = G.Services.Workspace.Gravity
 				end
 
-				executedAbilityJump = false
+				local executedAbilityJump = false
 
-				-- 1. Check for Yuzi Dash First
-				if LongJump.Values["Yuzi Jump"] then
-					handInvItem = character:FindFirstChild("HandInvItem")
-					if handInvItem and handInvItem.Value then
-						currentWeaponName = handInvItem.Value.Name
-
-						-- Verify if the held item is a valid Yuzi Dao
-						if currentWeaponName == "wood_dao" or currentWeaponName == "stone_dao" or currentWeaponName == "iron_dao" or currentWeaponName == "diamond_dao" or currentWeaponName == "emerald_dao" then
-
-							lookDir = localRootPart.CFrame.LookVector
-							currentPos = localRootPart.Position
-
-							dashArgs = {
-								"dash",
-								{
-									direction = Vector3.new(lookDir.X, lookDir.Y, lookDir.Z),
-									origin = Vector3.new(currentPos.X, currentPos.Y, currentPos.Z),
-									weapon = currentWeaponName
-								}
-							}
-
-							-- Fire the Yuzi Dash instantly
-							replicatedStorage:WaitForChild("events-@easy-games/game-core:shared/game-core-networking@getEvents.Events"):WaitForChild("useAbility"):FireServer(unpack(dashArgs))
-
-							task.wait(0.07)
-							executedAbilityJump = true
-						end
-					end
-				end
+                executedAbilityJump=FWNoModules.TryYuziLongJump(character,localRootPart,active)
+                if not active()or Player.Character~=character or not localRootPart.Parent then return end
 
 				-- 2. Fallback to Fireball Jump if no Yuzi Dash occurred
 				if not executedAbilityJump and LongJump.Values["Fireball Jump"] then
-					invFolder = FWNoModules.GetPrivateInventoryContainer()
+					local invFolder = FWNoModules.GetPrivateInventoryContainer()
 					if invFolder then
-						playerInv = FWNoModules.GetPrivateInventory(Players.LocalPlayer.Name)
+						local playerInv = FWNoModules.GetPrivateInventory(Players.LocalPlayer.Name)
 						if playerInv then
-							fireballInst = playerInv:FindFirstChild("fireball")
+							local fireballInst = playerInv:FindFirstChild("fireball")
 							if fireballInst then
-								handInvItem = character:FindFirstChild("HandInvItem")
+								local handInvItem = character:FindFirstChild("HandInvItem")
 								if handInvItem then
-									currentItemName = handInvItem.Value and handInvItem.Value.Name
-									oldItemInst = nil
+									local currentItemName = handInvItem.Value and handInvItem.Value.Name
+									local oldItemInst = nil
 
 									-- Equip fireball if not currently held
 									if currentItemName ~= "fireball" then
 										if currentItemName and currentItemName ~= "" then
 											oldItemInst = playerInv:FindFirstChild(currentItemName)
 										end
-										equipArgs = { { hand = fireballInst } }
+										local equipArgs = { { hand = fireballInst } }
 										netManaged:WaitForChild("SetInvItem"):InvokeServer(unpack(equipArgs))
 										task.wait(0.04) -- High-ping sync yield so server recognizes the held fireball
 									end
 
-									originPos = localRootPart.Position
-									targetPos = originPos - Vector3.new(0, 2, 0)
-									velocity = Vector3.new(0, -68, 0)
-									shotIdVal = getShotGUID()
+									local originPos = localRootPart.Position
+									local targetPos = originPos - Vector3.new(0, 2, 0)
+									local velocity = Vector3.new(0, -68, 0)
+									local shotIdVal = getShotGUID()
 
-									fireballItemRef = (FWNoModules.GetPrivateInventory(Player) and FWNoModules.GetPrivateInventory(Player):FindFirstChild("fireball")) or fireballInst
+									local fireballItemRef = (FWNoModules.GetPrivateInventory(Player) and FWNoModules.GetPrivateInventory(Player):FindFirstChild("fireball")) or fireballInst
 
-									fireArgs = {
+									local fireArgs = {
 										fireballItemRef,
 										"fireball",
 										"fireball",
@@ -17795,6 +17816,7 @@ LongJump.Callbacks.OnToggle = function(state)
 					end
 				end
 
+                if not active()or Player.Character~=character or not localRootPart.Parent then return end
 				-- 3. Execute Standard Long Jump / Glide
 				localRootPart.CFrame = localRootPart.CFrame + Vector3.new(0, 3, 0)
 
@@ -17804,11 +17826,12 @@ LongJump.Callbacks.OnToggle = function(state)
 					activePushForce.Parent = localRootPart
 				end
 
-				while loops["long jump"] and localRootPart and activePushForce.Parent do
-					look = localRootPart.CFrame.LookVector
-					flatDirection = Vector3.new(look.X, 0, look.Z).Unit
+                local pushForce=activePushForce
+				while active()and localRootPart.Parent and pushForce and pushForce.Parent do
+					local look = localRootPart.CFrame.LookVector
+					local flatDirection = Vector3.new(look.X, 0, look.Z).Unit
 
-					activePushForce.Velocity = Vector3.new(
+					pushForce.Velocity = Vector3.new(
 						flatDirection.X * GLIDE_SPEED,
 						UPWARD_LIFT,
 						flatDirection.Z * GLIDE_SPEED
@@ -17824,8 +17847,8 @@ LongJump.Callbacks.OnToggle = function(state)
 			activePushForce = nil
 		end
 
-		character = Players.LocalPlayer.Character
-		localRootPart = character and character:FindFirstChild("HumanoidRootPart")
+		local character=Players.LocalPlayer.Character
+		local localRootPart=character and character:FindFirstChild("HumanoidRootPart")
 
 		if localRootPart then
 			localRootPart.AssemblyLinearVelocity = Vector3.new(0, -60, 0)
@@ -18892,8 +18915,11 @@ nkHealthCache = {}
 pcall(function()
 	nkHealthRemote = G.Services.RS:WaitForChild("rbxts_include",5):WaitForChild("node_modules",5):WaitForChild("@rbxts",5):WaitForChild("net",5):WaitForChild("out",5):WaitForChild("_NetManaged",5):WaitForChild("BlockHealthbarUpdate",5)
 	FWNoModules.Connect(nkHealthRemote.OnClientEvent, function(d)
-		if type(d) ~= "table" or not d.blockPosition then return end
-		nkHealthCache[d.blockPosition.X .. "_" .. d.blockPosition.Y .. "_" .. d.blockPosition.Z] = {h = d.newHealth, m = d.maxHealth, t = os.clock()}
+        if type(d)~="table"or not d.blockPosition or type(d.newHealth)~="number"then return end
+        local key=d.blockPosition.X.."_"..d.blockPosition.Y.."_"..d.blockPosition.Z
+        local state={h=d.newHealth,m=d.maxHealth,t=os.clock()}
+        nkHealthCache[key]=state
+        if nkPredicted then nkPredicted[key]={h=state.h,m=state.m,t=state.t}end
 	end)
 end)
 
@@ -19175,29 +19201,43 @@ function nkIsBreakableName(n)
 	return n:find("wool") or n:find("plank") or n:find("stone") or n:find("wood") or n:find("brick") or n:find("clay") or n:find("sand") or n:find("glass") or n:find("obsidian") or n:find("marble") or n:find("slate") or n:find("andesite") or n:find("diorite") or n:find("granite") or n:find("moss") or n:find("cobble") or n:find("snow") or n:find("ice") or n:find("dirt") or n:find("grass") or n:find("log") or n:find("pillar") or n:find("slab") or n:find("ceramic") or n:find("iron_ore") or n:find("diamond_ore") or n:find("emerald_ore")
 end
 
-function fireBreak(blockPosition, hitPos, hitNormal)
-	args = {
-		{
-			blockRef = { blockPosition = blockPosition },
-			hitPosition = hitPos,
-			hitNormal = hitNormal
-		}
-	}
-	task.spawn(function()
-		pcall(function()
-			DamageBlock:InvokeServer(unpack(args))
-		end)
-	end)
+-- All Nuker requests share this private monotonic timestamp, including the first burst.
+function FWNoModules.CreateNukerGate(clock)
+    local last=-math.huge
+    return function(delay)
+        delay=tonumber(delay)
+        if not delay or delay~=delay or math.abs(delay)==math.huge or delay<=0 then delay=.3 end
+        delay=math.max(.05,delay)
+        local now=clock()
+        if now-last<delay then return false end
+        last=now
+        return true
+    end
+end
+FWNoModules.NukerReserve=FWNoModules.CreateNukerGate(os.clock)
+function fireBreak(blockPosition,hitPos,hitNormal)
+    if not loops["nuker"]or not DamageBlock then return false end
+    if os.clock()<(nkSwapWaitUntil or 0)then return false end
+    local delay=Nuker.Values["Break Speed"]
+    if Nuker.Values["Mode"]=="Legit"and Nuker.Values["Use Item Cooldowns"]then
+        delay=nkItemCooldown(nkHeldName())
+    end
+    if not FWNoModules.NukerReserve(delay)then return false end
+    local payload={blockRef={blockPosition=blockPosition},hitPosition=hitPos,hitNormal=hitNormal}
+    task.spawn(function()
+        if loops["nuker"]and FWNoModules.Runtime.active then pcall(DamageBlock.InvokeServer,DamageBlock,payload)end
+    end)
+    return true
 end
 
 function nkAutoToolCheck(mineBlock, now)
 	if not Nuker.Values["Auto Tool"] then return end
-	held = nkHeldName()
-	inv = FWNoModules.GetPrivateInventory(Player.Name)
-	tKey = tostring(nkGridOf(mineBlock.Position).X) .. "_" .. tostring(nkGridOf(mineBlock.Position).Y) .. "_" .. tostring(nkGridOf(mineBlock.Position).Z) .. "_" .. mineBlock.Name
+	local held = nkHeldName()
+	local inv = FWNoModules.GetPrivateInventory(Player.Name)
+	local tKey = tostring(nkGridOf(mineBlock.Position).X) .. "_" .. tostring(nkGridOf(mineBlock.Position).Y) .. "_" .. tostring(nkGridOf(mineBlock.Position).Z) .. "_" .. mineBlock.Name
 	if tKey ~= nkLastTargetKey then
 		nkLastTargetKey = tKey
-		bestTool = nkBestToolFor(mineBlock.Name, inv)
+		local bestTool = nkBestToolFor(mineBlock.Name, inv)
 		if bestTool and bestTool ~= held then
 			if nkSwapTool(bestTool) then
 				nkSwapWaitUntil = now + 0.1
@@ -19207,14 +19247,9 @@ function nkAutoToolCheck(mineBlock, now)
 	end
 end
 
-lastBreakTime = 0
-function tryBreak(bp, hitPos, hitNormal, hlCf, hlSize)
-	updateNukerHighlight(hlCf, hlSize)
-	now = os.clock()
-	if now < nkSwapWaitUntil then return end -- wait for auto-tool swap
-	if now - lastBreakTime < (Nuker.Values["Break Speed"] or 0.30) then return end
-	lastBreakTime = now
-	fireBreak(bp, hitPos, hitNormal)
+function tryBreak(bp,hitPos,hitNormal,hlCf,hlSize)
+    updateNukerHighlight(hlCf,hlSize)
+    return fireBreak(bp,hitPos,hitNormal)
 end
 
 -- ===== LEGIT EFFECTS (managed track, stops when not mining) =====
@@ -19299,7 +19334,8 @@ function nkSwapTool(toolName)
 end
 
 function nkNotifyTool(toolName)
-	now = os.clock()
+    if type(toolName)~="string"or toolName==""then return end
+	local now = os.clock()
 	if now - nkLastToolNotify > 0.5 then
 		nkLastToolNotify = now
 		NotificationSystem.Notify("Auto Tool", "Swapped to " .. toolName, 2)
@@ -19487,6 +19523,8 @@ Nuker.Callbacks.OnToggle = function(state)
 	nkClearPath()
 	nkStopLegitEffects()
 	nkDecision = nil
+    table.clear(nkPredicted)
+    table.clear(nkHealthCache)
 
 	if not loops["nuker"] then return end
 
@@ -19568,21 +19606,11 @@ Nuker.Callbacks.OnToggle = function(state)
 				return
 			end
 
-			if Nuker.Values["Use Item Cooldowns"] then
-				cool = nkItemCooldown(held)
-			else
-				cool = Nuker.Values["Break Speed"] or 0.3
-			end
-			if now - nkLegitLastBreak < cool then
-				updateCustomHpBar(mineBlock)
-				return
-			end
-			nkLegitLastBreak = now
-
-			cellCenter = nkGridOf(minePoint)
-			fireBreak(cellCenter, minePoint, (hrp.Position - minePoint).Unit)
-			nkPredictHit(mineBlock, cellCenter)
-			nkPlayLegitHit(mineBlock.Name, cellCenter)
+            local cellCenter=nkGridOf(minePoint)
+            if fireBreak(cellCenter,minePoint,(hrp.Position-minePoint).Unit)then
+                nkPredictHit(mineBlock,cellCenter)
+                nkPlayLegitHit(mineBlock.Name,cellCenter)
+            end
 			updateCustomHpBar(mineBlock)
 			return
 		end
@@ -19693,8 +19721,7 @@ Nuker.Callbacks.OnToggle = function(state)
 		if mineBlock then
 			nkAutoToolCheck(mineBlock, now) -- Auto Tool in Blatant
 			if blatBp then
-				tryBreak(blatBp, blatHit, blatNorm, blatCf, blatSize)
-				nkPredictHit(mineBlock, blatBp)
+                if tryBreak(blatBp,blatHit,blatNorm,blatCf,blatSize)then nkPredictHit(mineBlock,blatBp)end
 			end
 			updateCustomHpBar(mineBlock)
 		else
@@ -27995,7 +28022,7 @@ end)
 
 FWNoModules.Connect(Players.PlayerAdded, function(plr)
 	-- 1. Entity Cache
-	updatePlayers()
+	EC_SetupPlayer(plr)
 
 	-- 2. Nametags
 	if loops["nametags"] and plr ~= Player then
@@ -28016,7 +28043,7 @@ end)
 
 FWNoModules.Connect(Players.PlayerRemoving, function(plr)
 	-- 1. Entity Cache
-	updatePlayers()
+	EC_RemovePlayer(plr)
 
 	-- 2. Nametags
 	ntRemoveTag(plr)
@@ -37146,9 +37173,20 @@ function FWNoModules.ConfigureFeaturePort(port,FW,menu,save)
         self.items[name]=item;return item
     end
     local function bounds(text,size,face,width)
-        local params=GetTextBoundsParams.new()
-        params.Text=text;params.Size=size;params.Font=face;params.Width=width or 10000
-        return nativeGame:GetService("TextService"):GetTextBoundsAsync(params)
+        local params=nativeInstance.new("GetTextBoundsParams")
+        local service=nativeGame:GetService("TextService")
+        local ok,result=pcall(function()
+            if type(face)=="string"then face=Font.fromName(face)
+            elseif typeof(face)=="EnumItem"then face=Font.fromEnum(face)end
+            params.Text=tostring(text or "");params.Size=tonumber(size)or 14
+            params.Font=face or Font.fromEnum(Enum.Font.Gotham);params.Width=width or 10000
+            return service:GetTextBoundsAsync(params)
+        end)
+        params:Destroy()
+        if ok then return result end
+        local fallback,value=pcall(service.GetTextSize,service,tostring(text or ""),tonumber(size)or 14,Enum.Font.Gotham,Vector2.new(width or 10000,100000))
+        if fallback then return value end
+        return Vector2.new(0,tonumber(size)or 14)
     end
     local assetCache={}
     local function asset(path)
@@ -47268,6 +47306,12 @@ Run(function()
         until debug.getupvalue(Knit.Start, 1)
     end
 
+    -- Knit can be present before the match controllers are initialized.
+    -- Park while unused; avoid re-executing partially initialized shared code.
+    while not(Knit.Controllers and Knit.Controllers.BlockBreakController and Knit.Controllers.BlockBreakController.blockBreaker)do
+        if not vape.Active then if not vape.WaitForActive()then return end
+        else task.wait(.25)end
+    end
     local Flamework = require(ReplicatedStorage["rbxts_include"]["node_modules"]["@flamework"].core.out).Flamework
     local InventoryUtil = require(ReplicatedStorage.TS.inventory["inventory-util"]).InventoryUtil
     local ItemMetaModule = require(ReplicatedStorage.TS.item["item-meta"])
