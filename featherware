@@ -1,3 +1,4 @@
+-- Performance repair: indexed world objects, deduplicated pickups/chest requests, lazy ESP visuals and value-driven HP animation.
 -- Kit runtime revision: one shared Heartbeat, reusable non-overlapping workers and event-coalesced Zeno hit handling.
 -- Audit revision: parked shared frame signals, incremental reversible culling, event-driven lighting, and bounded ownership.
 -- Session ownership revision: cancellable workers, owned resources, lazy idle hooks, and specific spectate targets.
@@ -27,6 +28,11 @@ fwLocalPlayer:WaitForChild("PlayerGui")
 end
 
 if FWNoModules and FWNoModules.Runtime then
+    if nofall and nofall.on and type(nfStateChangedConns)=="table"then
+        local previousNoFallConnections=nfStateChangedConns
+        nfStateChangedConns={}
+        for _,connection in ipairs(previousNoFallConnections)do pcall(function()connection:Enable()end)end
+    end
     local player = game:GetService("Players").LocalPlayer
     local playerGui = player and player:FindFirstChild("PlayerGui")
     local previous = playerGui and playerGui:FindFirstChild("FeatherWare")
@@ -726,6 +732,46 @@ function FWNoModules.GatedKitJob(key,owner,callback,period)
     local unwatch=FWNoModules.WatchLoop(key,synchronize)
     FWNoModules.OnCleanup(function()unwatch();if job then job:Disconnect();job=nil end end)
     synchronize()
+end
+
+-- One live index replaces repeated broad-phase queries and workspace scans.
+function FWNoModules.CreateWorldIndex(deps)
+    local api={Named={chest={},team_crate={},SingleMushroom={}},Humanoids={}}
+    local active=true
+    local namedMembership={}
+    local function add(object)
+        if not active then return end
+        local list=api.Named[object.Name]
+        if list and(object:IsA('BasePart')or object:IsA('Model'))then list[object]=true;namedMembership[object]=list end
+        if object:IsA('Humanoid')then
+            local model=object.Parent
+            if model and model:IsA('Model')and model.Parent==deps.World then api.Humanoids[model]=object end
+        elseif object:IsA('Model')and object.Parent==deps.World then
+            local humanoid=object:FindFirstChildOfClass('Humanoid')
+            if humanoid then api.Humanoids[object]=humanoid end
+        end
+    end
+    local function remove(object)
+        local list=namedMembership[object];if list then list[object]=nil;namedMembership[object]=nil end
+        api.Humanoids[object]=nil
+        if object:IsA('Humanoid')and api.Humanoids[object.Parent]==object then api.Humanoids[object.Parent]=nil end
+    end
+    local added=deps.Connect(deps.World.DescendantAdded,add)
+    local removed=deps.Connect(deps.World.DescendantRemoving,remove)
+    for _,object in ipairs(deps.World:GetDescendants())do add(object)end
+    function api.Stop()
+        if not active then return end
+        active=false;deps.Disconnect(added);deps.Disconnect(removed)
+        for _,list in pairs(api.Named)do table.clear(list)end;table.clear(api.Humanoids);table.clear(namedMembership)
+    end
+    return api
+end
+function FWNoModules.GetWorldIndex()
+    if not FWNoModules.WorldIndex then
+        FWNoModules.WorldIndex=FWNoModules.WithSessionOwner(function()return FWNoModules.CreateWorldIndex({World=workspace,Connect=FWNoModules.Connect,Disconnect=FWNoModules.ReleaseConnection})end)
+        FWNoModules.OnCleanup(FWNoModules.WorldIndex.Stop)
+    end
+    return FWNoModules.WorldIndex
 end
 
 -- Cross-device input adapter. Desktop keeps the native service and mouse.
@@ -8405,40 +8451,28 @@ WhiteHits.Callbacks.OnToggle = function(state)
 end
 
 local function findNearbyContainers(radius, espOnly)
-	if not loops["chest stealer"] and not espOnly then 
-		return {}, {} 
-	end
-
-	local chests = {}
-	local crates = {}
-
-	local root = cachedHRP
-	if not root then return chests, crates end
-
-	-- FIX 1: MaxParts must be set as a property of OverlapParams!
-	local overlapParams = OverlapParams.new()
-	overlapParams.FilterDescendantsInstances = {Player.Character}
-	overlapParams.FilterType = Enum.RaycastFilterType.Exclude
-	overlapParams.MaxParts = 5000 
-
-	-- Only 3 arguments are passed to GetPartBoundsInRadius
-	local parts = G.Services.Workspace:GetPartBoundsInRadius(root.Position, radius, overlapParams)
-
-	for _, part in ipairs(parts) do
-		if part.Name == "chest" then
-			chests[#chests + 1] = part
-		elseif part.Name == "team_crate" then
-			if ChestStealer.Values["Own Crate"] == false then
-				if part:GetAttribute("Team") == Player:GetAttribute("Team") then
-					continue
-				end
-			end
-			crates[#crates + 1] = part
-		end
-	end
-
-	return chests, crates
+    local chests,crates={},{}
+    local root=cachedHRP
+    if not root or(not espOnly and not loops["chest stealer"])then return chests,crates end
+    local index=FWNoModules.GetWorldIndex()
+    for _,name in ipairs({"chest","team_crate"})do
+        for part in pairs(index.Named[name])do
+            if part.Parent and part:IsA("BasePart")and part.CanQuery then
+                local offset=part.CFrame:PointToObjectSpace(root.Position)
+                local half=part.Size*.5
+                local dx=math.max(math.abs(offset.X)-half.X,0)
+                local dy=math.max(math.abs(offset.Y)-half.Y,0)
+                local dz=math.max(math.abs(offset.Z)-half.Z,0)
+                if dx*dx+dy*dy+dz*dz<=radius*radius then
+                    if name=="chest"then chests[#chests+1]=part
+                    elseif ChestStealer.Values["Own Crate"]~=false or part:GetAttribute("Team")~=Player:GetAttribute("Team")then crates[#crates+1]=part end
+                end
+            end
+        end
+    end
+    return chests,crates
 end
+
 
 
 BedESP = Visuals:CreateButton("BedESP", nil, true)
@@ -8738,8 +8772,8 @@ function amLoop()
 	range = tonumber(AutoMushRoom.Values["Range"]) or 5
 
 	-- Scan for SingleMushroom models in Workspace
-	for _, obj in ipairs(G.Services.Workspace:GetChildren()) do
-		if obj:IsA("Model") and obj.Name == "SingleMushroom" then
+	for obj in pairs(FWNoModules.GetWorldIndex().Named.SingleMushroom) do
+		if obj.Parent==G.Services.Workspace and obj:IsA("Model") and obj.Name == "SingleMushroom" then
 			primPart = obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")
 			if primPart then
 				dist = (hrp.Position - primPart.Position).Magnitude
@@ -11209,7 +11243,7 @@ Killaura:CreateToggle("Respect Weapon Cooldown", false, nil)
 Killaura:CreateToggle("Adaptive Hit Timing", true, nil)
 Killaura:CreateToggle("Precise Hit Timing", true, nil)
 Killaura:CreateButton("Print Timing Report", function() FWNoModules.SwordTiming.PrintReport() end)
-Killaura:CreateSlider("Reach", 0, 18, 12.4, nil)
+Killaura:CreateSlider("Reach", 0, 18, 12.4, nil, 0.01)
 Killaura:CreateSlider("Angle Check", 0, 360, 180, nil, 1)
 Killaura:CreateToggle("Wall Check", true, nil)
 Killaura:CreateToggle("Target Players", true, nil)
@@ -11224,7 +11258,7 @@ Killaura:CreateToggle("Require Sword Equipped", true, nil)
 Killaura:CreateToggle("Multi Target Hit", false, nil)
 Killaura:CreateToggle("Check If Sophia Frozen", true, nil)
 Killaura:CreateToggle("Swing Animation", true, nil)
-Killaura:CreateSlider("Swing Range", 18, 50, 20, nil, 1)
+Killaura:CreateSlider("Swing Range", 18, 50, 20, nil, 0.01)
 Killaura:CreateSlider("Swing Speed", 0, 0.5, 0.111, nil, 0.001)
 Killaura:CreateToggle("Calculate Swing Speed", false, nil)
 Killaura:CreateToggle("Range Visualiser", false, nil)
@@ -13077,42 +13111,49 @@ local activeChestHooks = {} -- [container] = { conn = RBXScriptConnection, inven
 local highlightTween = nil
 local lastHighlightTarget = nil
 
--- Queue System to prevent server throttling and infinite yields
-local stealQueue = {} 
-local queueActive = false
-
-local function processQueue()
-	if queueActive then return end
-	queueActive = true
-
-	task.spawn(function()
-		while #stealQueue > 0 and loops["chest stealer"] do
-			local data = table.remove(stealQueue, 1)
-			local inv, item, c = data.inv, data.item, data.c
-
-			-- Ensure the item is still in the chest and the chest exists
-			if item and item.Parent == inv and c and c.Parent then
-				local root = cachedHRP
-				if root then
-					-- FIX 2: Final distance check right before stealing
-					local dist = (c.Position - root.Position).Magnitude
-					local trueRange = tonumber(ChestStealer.Values["Range"]) or 20
-
-					if dist <= trueRange then
-						-- FIX 3: Wrap InvokeServer in spawn so server anti-cheat can't hang our loop
-						task.spawn(function()
-							pcall(function() takeItem:InvokeServer(inv, item) end)
-						end)
-					end
-				end
-			end
-		end
-		queueActive = false
-	end)
+-- An item stays pending until its request completes, including yielded RPCs.
+function FWNoModules.CreateChestRequestQueue(deps)
+    local api={}
+    local pending={}
+    local lastAttempt=setmetatable({},{__mode='k'})
+    local tasks={}
+    local generation=0
+    function api.Enqueue(inv,item,container)
+        if pending[item]or not deps.Enabled()then return end
+        local now=deps.Clock()
+        if lastAttempt[item]and now-lastAttempt[item]<.15 then return end
+        lastAttempt[item]=now;pending[item]=true
+        local token=generation
+        local thread
+        thread=deps.Spawn(function()
+            if token~=generation then return end
+            if deps.Valid(inv,item,container)then pcall(deps.Purchase,inv,item)end
+            if token==generation then pending[item]=nil end
+            if thread then tasks[thread]=nil end
+        end)
+        tasks[thread]=true
+    end
+    function api.Stop()
+        generation+=1
+        for thread in pairs(tasks)do pcall(deps.Cancel,thread)end
+        tasks={};pending={};table.clear(lastAttempt)
+    end
+    return api
 end
+local chestRequests=FWNoModules.CreateChestRequestQueue({
+    Enabled=function()return loops['chest stealer']and FWNoModules.Runtime.active end,
+    Clock=os.clock,Spawn=task.defer,Cancel=task.cancel,
+    Valid=function(inv,item,container)
+        local root=cachedHRP
+        return loops['chest stealer']and root and container.Parent and item.Parent==inv and(container.Position-root.Position).Magnitude<=(tonumber(ChestStealer.Values['Range'])or 20)
+    end,
+    Purchase=function(inv,item)return takeItem:InvokeServer(inv,item)end,
+})
+FWNoModules.OnCleanup(chestRequests.Stop)
 
 -- ---------- HIGHLIGHT HELPERS ----------
 local function hideChestHighlight()
+    if not lastHighlightTarget and chestStealBox.Parent==game.Lighting then return end
 	lastHighlightTarget = nil
 	if highlightTween then highlightTween:Cancel() highlightTween = nil end
 	chestStealBox.Parent = game.Lighting
@@ -13147,9 +13188,10 @@ local function stopChestStealer()
 	end
 	for container, hookInfo in pairs(activeChestHooks) do 
 		if hookInfo.conn then hookInfo.conn:Disconnect() end
+        if hookInfo.removed then hookInfo.removed:Disconnect()end
 	end
 	activeChestHooks = {}
-	stealQueue = {}
+    chestRequests.Stop()
 	hideChestHighlight()
 end
 
@@ -13182,42 +13224,30 @@ local function startChestStealer()
 						local inv = folderVal and folderVal.Value
 						local hasItems = false
 
-						if inv then
-							-- 1. Main loop sweep (Retries items naturally if you walked away and walked back)
-							for _, item in ipairs(inv:GetChildren()) do
-								if item.Name ~= "ChestOwner" then
-									hasItems = true
-
-									-- Only push to steal queue if actually within stealing range
-									if dist <= trueRange then
-										local inQueue = false
-										for _, q in ipairs(stealQueue) do
-											if q.item == item then inQueue = true break end
-										end
-										if not inQueue then
-											table.insert(stealQueue, {inv = inv, item = item, c = c})
-										end
-									end
-								end
-							end
-
-							-- 2. Hook for instant reaction
-							if not activeChestHooks[c] then
-								local conn = FWNoModules.Connect(inv.ChildAdded, function(item)
-									if item.Name ~= "ChestOwner" then
-										highlightChestContainer(c)
-
-										-- Only enqueue if we are close enough to steal it
-										local currentDist = (c.Position - cachedHRP.Position).Magnitude
-										if currentDist <= trueRange then
-											table.insert(stealQueue, {inv = inv, item = item, c = c})
-											processQueue()
-										end
-									end
-								end)
-								activeChestHooks[c] = { conn = conn, inventory = inv }
-							end
-						end
+                        if inv then
+                            local hook=activeChestHooks[c]
+                            if hook and hook.inventory~=inv then
+                                hook.conn:Disconnect();hook.removed:Disconnect();activeChestHooks[c]=nil;hook=nil
+                            end
+                            if not hook then
+                                hook={inventory=inv,items={}}
+                                for _,item in ipairs(inv:GetChildren())do if item.Name~="ChestOwner"then hook.items[item]=true end end
+                                hook.conn=FWNoModules.Connect(inv.ChildAdded,function(item)
+                                    if item.Name=="ChestOwner"then return end
+                                    hook.items[item]=true
+                                    if ChestStealer.Values["Highlight"]then highlightChestContainer(c)end
+                                    chestRequests.Enqueue(inv,item,c)
+                                end)
+                                hook.removed=FWNoModules.Connect(inv.ChildRemoved,function(item)hook.items[item]=nil end)
+                                activeChestHooks[c]=hook
+                            end
+                            for item in pairs(hook.items)do
+                                if item.Parent==inv then
+                                    hasItems=true
+                                    if dist<=trueRange then chestRequests.Enqueue(inv,item,c)end
+                                else hook.items[item]=nil end
+                            end
+                        end
 
 						if hasItems and dist < nearestDist then
 							nearestDist = dist
@@ -13229,19 +13259,19 @@ local function startChestStealer()
 				if ChestStealer.Values["Crates"] then for _, c in ipairs(dCrates) do processDetected(c) end end
 				if ChestStealer.Values["Chests"] then for _, c in ipairs(dChests) do processDetected(c) end end
 
-				-- Start queue processing if we caught missed items
-				if #stealQueue > 0 then processQueue() end
+				-- In-flight requests are deduplicated per item.
 
 				-- Cleanup hooks for chests we walked too far away from
 				for container, hookInfo in pairs(activeChestHooks) do
 					if not nearbyContainers[container] or not container.Parent then
 						if hookInfo.conn then hookInfo.conn:Disconnect() end
+                        if hookInfo.removed then hookInfo.removed:Disconnect()end
 						activeChestHooks[container] = nil
 					end
 				end
 
 				-- Update Highlight
-				if nearestContainer then
+				if nearestContainer and ChestStealer.Values["Highlight"]then
 					highlightChestContainer(nearestContainer)
 				else
 					hideChestHighlight()
@@ -14413,250 +14443,128 @@ function getSetting(name, defaultVal)
 end
 
 function isValidTarget(model)
-	if not model or not model.Parent then return false end
-
-	hum = model:FindFirstChildOfClass("Humanoid")
-	if not hum or hum.Health <= 0 then return false end
-
-	targetPlayer = Players:GetPlayerFromCharacter(model)
-	isOwn = (model == Player.Character)
-
-	if isOwn then
-		return getSetting("ESP On Own Player", false)
-	end
-
-	if targetPlayer then
-		if not getSetting("Target Players", true) then return false end
-		if targetPlayer.Team and Player.Team and targetPlayer.Team == Player.Team then
-			return false
-		end
-		return true
-	else
-		return getSetting("Target NPCs", true)
-	end
+    if not model or not model.Parent then return false end
+    local humanoid=model:FindFirstChildOfClass("Humanoid")
+    if not humanoid or humanoid.Health<=0 then return false end
+    if model==Player.Character then return getSetting("ESP On Own Player",false)end
+    local target=Players:GetPlayerFromCharacter(model)
+    if target then
+        return getSetting("Target Players",true)and not(target.Team and Player.Team and target.Team==Player.Team)
+    end
+    return getSetting("Target NPCs",true)
 end
-
--- Weak keys prevent memory leaks if the game destroys a character unexpectedly
-activeESPCache = setmetatable({}, {__mode = "k"})
-espConnections = {}
-CollectionService = game:GetService("CollectionService")
-
+activeESPCache=setmetatable({},{__mode="k"})
+espConnections={}
+CollectionService=game:GetService("CollectionService")
+local espMembership={}
+local function espHide(data)
+    if data.visible==false then return end
+    if data.Frame2D then data.Frame2D.Visible=false end
+    if data.Box3D then data.Box3D.Transparency=1;data.Selection3D.Visible=false end
+    for _,line in ipairs(data.SkeletonLines)do line.Visible=false end
+    data.visible=false
+end
+local function espEnsureMode(data,mode)
+    if data.mode==mode then return end
+    espHide(data);data.mode=mode
+    if mode=="2D"and not data.Frame2D then
+        local frame=FWNoModules.OwnInstance(Instance.new("Frame"))
+        frame.Name="2D_ESP_Frame";frame.BackgroundTransparency=1;frame.BorderSizePixel=0;frame.Visible=false;frame.Parent=espScreenGui
+        local stroke=FWNoModules.OwnInstance(Instance.new("UIStroke"));stroke.Thickness=1.5;stroke.Parent=frame
+        data.Frame2D=frame;data.Stroke2D=stroke
+    elseif mode=="3D"and not data.Box3D then
+        local cf,size=data.Model:GetBoundingBox()
+        local box=FWNoModules.OwnInstance(Instance.new("Part"))
+        box.Name="3D_ESP_BOX";box.Anchored=false;box.CanCollide=false;box.Massless=true;box.CanTouch=false;box.CanQuery=false
+        box.Material=Enum.Material.SmoothPlastic;box.Size=size;box.CFrame=cf;box.Transparency=1;box.Parent=data.Model
+        local weld=FWNoModules.OwnInstance(Instance.new("WeldConstraint"));weld.Part0=box;weld.Part1=data.HRP;weld.Parent=box
+        local selection=FWNoModules.OwnInstance(Instance.new("SelectionBox"));selection.Adornee=box;selection.LineThickness=.05;selection.Visible=false;selection.Parent=box
+        data.Box3D=box;data.Weld3D=weld;data.Selection3D=selection
+    elseif mode=="Skeleton"and #data.SkeletonLines==0 then
+        local humanoid=data.Model:FindFirstChildOfClass("Humanoid")
+        local list=humanoid and humanoid.RigType==Enum.HumanoidRigType.R15 and R15_JOINTS or R6_JOINTS
+        for _,pair in ipairs(list)do
+            local a=data.Model:FindFirstChild(pair[1]);local b=data.Model:FindFirstChild(pair[2])
+            if a and b then
+                local line=FWNoModules.OwnInstance(Instance.new("Frame"))
+                line.Name="SkeletonLine";line.AnchorPoint=Vector2.new(.5,.5);line.BorderSizePixel=0;line.BackgroundTransparency=0;line.Visible=false;line.Parent=espScreenGui
+                local stroke=FWNoModules.OwnInstance(Instance.new("UIStroke"));stroke.Thickness=1;stroke.Color=Color3.new(0,0,0);stroke.Parent=line
+                data.CachedJoints[#data.CachedJoints+1]={a,b};data.SkeletonLines[#data.SkeletonLines+1]=line
+            end
+        end
+    end
+end
 function createESPContainer(model)
-	if activeESPCache[model] then return end
-
-	hrp = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
-	head = model:FindFirstChild("Head")
-	hum = model:FindFirstChildOfClass("Humanoid")
-
-	if not hrp or not head then return end
-
-	container = {
-		Model = model,
-		HRP = hrp,
-		Head = head,
-		Frame2D = nil,
-		Stroke2D = nil,
-		Box3D = nil,
-		Selection3D = nil,
-		Weld3D = nil,
-		SkeletonLines = {},
-		CachedJoints = {}
-	}
-
-	-- Parent 2D elements to mainScreenUI so they hide with the menu
-	frame2D = FWNoModules.OwnInstance(Instance.new("Frame"))
-	frame2D.Name = "2D_ESP_Frame"
-	frame2D.BackgroundTransparency = 1
-	frame2D.BorderSizePixel = 0
-	frame2D.Size = UDim2.fromOffset(0, 0)
-	frame2D.Visible = false
-	frame2D.Parent = espScreenGui
-
-	stroke2D = FWNoModules.OwnInstance(Instance.new("UIStroke"))
-	stroke2D.Thickness = 1.5
-	stroke2D.Parent = frame2D
-
-	container.Frame2D = frame2D
-	container.Stroke2D = stroke2D
-
-	cf, sz = model:GetBoundingBox()
-
-	box3D = FWNoModules.OwnInstance(Instance.new("Part"))
-	box3D.Name = "3D_ESP_BOX"
-	box3D.Anchored = false
-	box3D.CanCollide = false
-	box3D.Massless = true 
-	box3D.CanTouch = false
-	box3D.CanQuery = false 
-	box3D.Material = Enum.Material.SmoothPlastic
-	box3D.Size = sz
-	box3D.CFrame = cf
-	box3D.Transparency = 1
-	box3D.Parent = model
-
-	weld3D = FWNoModules.OwnInstance(Instance.new("WeldConstraint"))
-	weld3D.Part0 = box3D
-	weld3D.Part1 = hrp
-	weld3D.Parent = box3D
-
-	sel3D = FWNoModules.OwnInstance(Instance.new("SelectionBox"))
-	sel3D.Adornee = box3D
-	sel3D.LineThickness = 0.05
-	sel3D.Visible = false
-	sel3D.Parent = box3D
-
-	container.Box3D = box3D
-	container.Selection3D = sel3D
-	container.Weld3D = weld3D
-
-	jointList = (hum and hum.RigType == Enum.HumanoidRigType.R15) and R15_JOINTS or R6_JOINTS
-	for _, pair in pairs(jointList) do
-		p1 = model:FindFirstChild(pair[1])
-		p2 = model:FindFirstChild(pair[2])
-		if p1 and p2 then
-			table.insert(container.CachedJoints, {p1, p2})
-
-			line = FWNoModules.OwnInstance(Instance.new("Frame"))
-			line.Name = "SkeletonLine"
-			line.AnchorPoint = Vector2.new(0.5, 0.5)
-			line.BorderSizePixel = 0
-			line.BackgroundTransparency = 0
-			line.Visible = false
-			line.Parent = espScreenGui
-
-			stroke = FWNoModules.OwnInstance(Instance.new("UIStroke"))
-			stroke.Thickness = 1
-			stroke.Color = Color3.new(0, 0, 0)
-			stroke.Parent = line
-
-			table.insert(container.SkeletonLines, line)
-		end
-	end
-
-	activeESPCache[model] = container
+    if activeESPCache[model]or not isValidTarget(model)then return end
+    local root=model:FindFirstChild("HumanoidRootPart")or model.PrimaryPart
+    local head=model:FindFirstChild("Head")
+    if not root or not head then return end
+    activeESPCache[model]={Model=model,HRP=root,Head=head,SkeletonLines={},CachedJoints={}}
 end
-
 function removeESPContainer(model)
-	data = activeESPCache[model]
-	if not data then return end
-
-	if data.Frame2D then data.Frame2D:Destroy() end
-	if data.Box3D then data.Box3D:Destroy() end
-	for _, line in pairs(data.SkeletonLines) do
-		if line then line:Destroy() end
-	end
-
-	activeESPCache[model] = nil
+    local data=activeESPCache[model];if not data then return end
+    if data.Frame2D then data.Frame2D:Destroy()end
+    if data.Box3D then data.Box3D:Destroy()end
+    for _,line in ipairs(data.SkeletonLines)do line:Destroy()end
+    activeESPCache[model]=nil
 end
-
 function updateESP()
-	cam = G.Services.Workspace.CurrentCamera
-	if not cam then return end
-
-	mode = getSetting("ESP Mode", "2D")
-	color2D = getSetting("2D Box Color", Color3.fromRGB(255, 0, 0))
-	fill2D = getSetting("Fill 2D Box", false)
-	color3D = getSetting("3D Box Color", Color3.fromRGB(85, 0, 127))
-	fill3D = getSetting("Fill 3D Box", true)
-	colorSkel = getSetting("Skeleton Color", Color3.fromRGB(255, 0, 0))
-
-	camPos = cam.CFrame.Position
-
-	-- SYNC: Check EntityCache for any new models that need ESP containers created
-	local function syncWithCache(cacheTable)
-		for _, model in ipairs(cacheTable) do
-			if model and model.Parent and not activeESPCache[model] then
-				createESPContainer(model)
-			end
-		end
-	end
-
-	syncWithCache(EntityCache.Players)
-	syncWithCache(EntityCache.NPCs)
-
-	-- Render Loop
-	for model, data in pairs(activeESPCache) do
-		-- CLEANUP: If the model is no longer in the EntityCache, remove its ESP
-		if not table.find(EntityCache.Players, model) and not table.find(EntityCache.NPCs, model) then
-			removeESPContainer(model)
-			continue
-		end
-
-		if not isValidTarget(model) then
-			if data.Frame2D then data.Frame2D.Visible = false end
-			if data.Box3D then data.Box3D.Transparency = 1 end
-			if data.Selection3D then data.Selection3D.Visible = false end
-			for _, line in pairs(data.SkeletonLines) do line.Visible = false end
-			continue
-		end
-
-		hrpPos = data.HRP.Position
-		if (hrpPos - camPos).Magnitude > 500 then
-			if data.Frame2D then data.Frame2D.Visible = false end
-			if data.Box3D then data.Box3D.Transparency = 1 end
-			continue
-		end
-
-		if mode == "2D" then
-			if data.Box3D then data.Box3D.Transparency = 1 end
-			if data.Selection3D then data.Selection3D.Visible = false end
-			for _, line in pairs(data.SkeletonLines) do line.Visible = false end
-
-			topPos = data.Head.Position + Vector3.new(0, data.Head.Size.Y * 0.5 + 0.2, 0)
-			botPos = data.HRP.Position - Vector3.new(0, data.HRP.Size.Y * 1.5, 0)
-
-			topScreen, topVis = cam:WorldToViewportPoint(topPos)
-			botScreen, botVis = cam:WorldToViewportPoint(botPos)
-
-			if topVis or botVis then
-				height = math.abs(topScreen.Y - botScreen.Y)
-				width = height * 0.55
-				data.Frame2D.Position = UDim2.fromOffset(topScreen.X - (width / 2), topScreen.Y)
-				data.Frame2D.Size = UDim2.fromOffset(width, height)
-				data.Stroke2D.Color = color2D
-				data.Frame2D.BackgroundColor3 = color2D
-				data.Frame2D.BackgroundTransparency = fill2D and 0.65 or 1
-				data.Frame2D.Visible = true
-			else
-				data.Frame2D.Visible = false
-			end
-		elseif mode == "3D" then
-			if data.Frame2D then data.Frame2D.Visible = false end
-			for _, line in pairs(data.SkeletonLines) do line.Visible = false end
-			if data.Box3D and data.Selection3D then
-				data.Box3D.Color = color3D
-				data.Box3D.Transparency = fill3D and 0.65 or 1
-				data.Selection3D.Color3 = color3D
-				data.Selection3D.Visible = true
-			end
-		elseif mode == "Skeleton" then
-			if data.Frame2D then data.Frame2D.Visible = false end
-			if data.Box3D then data.Box3D.Transparency = 1 end
-			if data.Selection3D then data.Selection3D.Visible = false end
-			for idx, pair in pairs(data.CachedJoints) do
-				v1, vis1 = cam:WorldToViewportPoint(pair[1].Position)
-				v2, vis2 = cam:WorldToViewportPoint(pair[2].Position)
-				lineFrame = data.SkeletonLines[idx]
-				if vis1 and vis2 and lineFrame then
-					ptA = Vector2.new(v1.X, v1.Y)
-					ptB = Vector2.new(v2.X, v2.Y)
-					dist = (ptB - ptA).Magnitude
-					center = (ptA + ptB) * 0.5
-					ang = math.deg(math.atan2(ptB.Y - ptA.Y, ptB.X - ptA.X))
-					lineFrame.Position = UDim2.fromOffset(center.X, center.Y)
-					lineFrame.Size = UDim2.fromOffset(dist, 3)
-					lineFrame.Rotation = ang
-					lineFrame.BackgroundColor3 = colorSkel
-					lineFrame.Visible = true
-				elseif lineFrame then
-					lineFrame.Visible = false
-				end
-			end
-		end
-	end
+    local cam=G.Services.Workspace.CurrentCamera;if not cam then return end
+    local mode=getSetting("ESP Mode","2D")
+    local color=mode=="2D"and getSetting("2D Box Color",Color3.fromRGB(255,0,0))or mode=="3D"and getSetting("3D Box Color",Color3.fromRGB(85,0,127))or getSetting("Skeleton Color",Color3.fromRGB(255,0,0))
+    local fill=mode=="2D"and getSetting("Fill 2D Box",false)or mode=="3D"and getSetting("Fill 3D Box",true)or false
+    local cameraPosition=cam.CFrame.Position
+    table.clear(espMembership)
+    for _,list in ipairs({EntityCache.Players,EntityCache.NPCs})do
+        for _,model in ipairs(list)do
+            espMembership[model]=true
+            if not activeESPCache[model]then createESPContainer(model)end
+        end
+    end
+    for model,data in pairs(activeESPCache)do
+        if not espMembership[model]or not model.Parent or not data.HRP.Parent or not data.Head.Parent then
+            removeESPContainer(model);continue
+        end
+        if not isValidTarget(model)or(data.HRP.Position-cameraPosition).Magnitude>500 then espHide(data);continue end
+        espEnsureMode(data,mode)
+        if data.visible~=true or data.styleColor~=color or data.styleFill~=fill or data.styleMode~=mode then
+            data.styleMode=mode;data.styleColor=color;data.styleFill=fill
+            if mode=="2D"then
+                data.Stroke2D.Color=color;data.Frame2D.BackgroundColor3=color;data.Frame2D.BackgroundTransparency=fill and .65 or 1
+            elseif mode=="3D"then
+                data.Box3D.Color=color;data.Box3D.Transparency=fill and .65 or 1;data.Selection3D.Color3=color;data.Selection3D.Visible=true
+            else for _,line in ipairs(data.SkeletonLines)do line.BackgroundColor3=color end end
+        end
+        data.visible=true
+        if mode=="2D"then
+            local top,topVisible=cam:WorldToViewportPoint(data.Head.Position+Vector3.new(0,data.Head.Size.Y*.5+.2,0))
+            local bottom,bottomVisible=cam:WorldToViewportPoint(data.HRP.Position-Vector3.new(0,data.HRP.Size.Y*1.5,0))
+            if topVisible or bottomVisible then
+                local height=math.abs(top.Y-bottom.Y);local width=height*.55
+                local position=UDim2.fromOffset(top.X-width*.5,top.Y);local size=UDim2.fromOffset(width,height)
+                if data.Frame2D.Position~=position then data.Frame2D.Position=position end
+                if data.Frame2D.Size~=size then data.Frame2D.Size=size end
+                if not data.Frame2D.Visible then data.Frame2D.Visible=true end
+            elseif data.Frame2D.Visible then data.Frame2D.Visible=false end
+        elseif mode=="Skeleton"then
+            for index,pair in ipairs(data.CachedJoints)do
+                local line=data.SkeletonLines[index]
+                if pair[1].Parent and pair[2].Parent then
+                    local a,visibleA=cam:WorldToViewportPoint(pair[1].Position);local b,visibleB=cam:WorldToViewportPoint(pair[2].Position)
+                    if visibleA and visibleB then
+                        local p,q=Vector2.new(a.X,a.Y),Vector2.new(b.X,b.Y)
+                        local center=(p+q)*.5
+                        line.Position=UDim2.fromOffset(center.X,center.Y);line.Size=UDim2.fromOffset((q-p).Magnitude,3)
+                        line.Rotation=math.deg(math.atan2(q.Y-p.Y,q.X-p.X));line.Visible=true
+                    else line.Visible=false end
+                else line.Visible=false end
+            end
+        end
+    end
 end
 
 function cleanAllESP()
+    table.clear(espMembership)
 	for name, conn in pairs(espConnections) do
 		if conn then pcall(function() conn:Disconnect() end) end
 	end
@@ -14672,8 +14580,8 @@ ESP.Callbacks.OnToggle = function(state)
 
 	if state then
 		-- Initial load of entities currently in the cache
-		for _, model in ipairs(EntityCache.Players) do createESPContainer(model) end
-		for _, model in ipairs(EntityCache.NPCs) do createESPContainer(model) end
+		for _, model in ipairs(EntityCache.Players) do if isValidTarget(model)then createESPContainer(model)end end
+		for _, model in ipairs(EntityCache.NPCs) do if isValidTarget(model)then createESPContainer(model)end end
 
 		-- Hook the render loop (it now automatically syncs with the EntityCache arrays)
 		espConnections["RenderStepped"] = FWNoModules.TrackFrameConnection(G.Services.RunService.RenderStepped:Connect(updateESP))
@@ -15706,7 +15614,7 @@ FWNoModules.Connect(BedBreakEvent.OnClientEvent, function(data)
 end)
 
 function FWNoModules.CreateAutoBuyer(deps)
-    local api={nextRequest=0,attempts={}}
+    local api={nextRequest=0,attempts={},Status="Off",Sent=0,Succeeded=0}
     local generation=0
     local worker
     local swordChain={"wood_sword","stone_sword","iron_sword","diamond_sword","emerald_sword"}
@@ -15731,13 +15639,13 @@ function FWNoModules.CreateAutoBuyer(deps)
         return true
     end
     local function best(ctx,chain)
-        local current=0
+        local current=(chain==swordChain or chain==daoChain)and 1 or 0
         for index,name in ipairs(chain)do if owned(ctx,name)then current=index end end
         local selected,reserve
         for index=current+1,#chain do
             local item=ctx.offer(chain[index])
             if allowed(ctx,item)then
-                if item.requireInInventoryToTierUp and index>1 and not owned(ctx,chain[index-1])then break end
+                if item.requireInInventoryToTierUp and index>1 and not(index==2 and(chain==swordChain or chain==daoChain))and not owned(ctx,chain[index-1])then break end
                 if not reserve and item.currency=="iron"then reserve=item.price end
                 if amount(ctx,item.currency)>=item.price then selected=item end
                 if item.nextTier then break end
@@ -15747,10 +15655,11 @@ function FWNoModules.CreateAutoBuyer(deps)
     end
     function api.Plan(ctx,options)
         if not ctx or not ctx.alive then return nil end
+        api.Status="Waiting for an affordable eligible upgrade or item"
         local reservedIron=0
         if options["Auto Upgrade Swords"]and ctx.itemShop then
             local yuzi=ctx.kits.dasher or ctx.kits.yuzi
-            for _,name in ipairs(daoChain)do if owned(ctx,name)then yuzi=true;break end end
+            for _,name in ipairs(daoChain)do if owned(ctx,name)then yuzi=true;ctx.kits.dasher=true;break end end
             local superior=owned(ctx,"rageblade")or owned(ctx,"rage_blade")or owned(ctx,"void_sword")
             if not superior then
                 local item,reserve=best(ctx,yuzi and daoChain or swordChain)
@@ -15789,6 +15698,7 @@ function FWNoModules.CreateAutoBuyer(deps)
     end
     function api.Stop()
         generation+=1
+        api.Status="Off"
         if worker then pcall(deps.Cancel,worker);worker=nil end
     end
     function api.Start()
@@ -15798,20 +15708,33 @@ function FWNoModules.CreateAutoBuyer(deps)
             while active()do
                 local options=deps.Options()
                 local wanted=options["Auto Buy Wool"]or options["Auto Upgrade Swords"]or options["Auto Upgrade Armor"]or options["Auto Team Upgrades"]
-                local ok,ctx
-                if wanted and deps.Clock()>=api.nextRequest then ok,ctx=pcall(deps.Context)end
+                local ok,ctx,reason
+                if not wanted then api.Status="No purchase types enabled. Enable a setting under Auto Buy."end
+                if wanted and deps.Clock()>=api.nextRequest then
+                    ok,ctx,reason=pcall(deps.Context)
+                    if not ok then api.Status="Context failed: "..tostring(ctx);api.LastError=api.Status
+                    elseif not ctx then api.Status=reason or"Waiting for character and shop"end
+                end
                 if ok and ctx then
                     local planned,plan=pcall(api.Plan,ctx,options)
-                    if not planned then plan=nil end
+                    if not planned then api.Status="Planning failed: "..tostring(plan);api.LastError=api.Status;plan=nil end
                     if plan then
                         api.nextRequest=deps.Clock()+.3
                         if plan.signature then api.attempts[plan.signature]=true end
+                        api.Sent+=1
+                        api.LastPurchase=plan.id or plan.item.itemType
+                        api.Status="Buying "..api.LastPurchase
                         local sent,result=pcall(deps.Purchase,plan)
                         if not active()then return end
                         if sent and result~=false and result~=nil then
+                            api.Succeeded+=1;api.Status="Bought "..api.LastPurchase
                             if deps.Equip then pcall(deps.Equip,plan,active)end
                             api.nextRequest=deps.Clock()+.3
-                        else api.nextRequest=deps.Clock()+1 end
+                        else
+                            api.Status=sent and("Server declined "..api.LastPurchase.." ("..tostring(result)..")")or("Purchase failed: "..tostring(result))
+                            api.LastError=api.Status
+                            api.nextRequest=deps.Clock()+1
+                        end
                     end
                 end
                 deps.Wait(.2)
@@ -15827,22 +15750,40 @@ local function updateInventory()return FWNoModules.GetPrivateInventory(Player.Na
 do
     local modules={}
     local nextLoad=0
+    local loadError
+    local function fail(reason)loadError=tostring(reason)end
     local function find(root,path)
         for _,name in ipairs(path)do root=root and root:FindFirstChild(name)end
         return root
     end
+    -- Use the same game-script identity as the imported panel's shop loader.
+    -- Restore the caller even if a module throws or yields.
+    local function callGame(fn,...)
+        local identity
+        if type(getthreadidentity)=="function"and type(setthreadidentity)=="function"then
+            local ok,value=pcall(getthreadidentity)
+            if ok then
+                local changed=pcall(setthreadidentity,2)
+                if changed then identity=value end
+            end
+        end
+        local result=table.pack(pcall(fn,...))
+        if identity~=nil then pcall(setthreadidentity,identity)end
+        return table.unpack(result,1,result.n)
+    end
     local function loadModule(path)
         local object=find(G.Services.RS,path)
         if not object then return nil end
-        local ok,value=pcall(require,object)
+        local ok,value=callGame(require,object)
         if ok then return value end
+        fail(value)
     end
     local function resolve()
         if os.clock()<nextLoad then return end
         nextLoad=os.clock()+1
         if not modules.override then
             local value=loadModule({"TS","games","bedwars","shop","bedwars-shop-override"})
-            if value and value.getBedwarsShopOverrides then modules.override=pcall(value.getBedwarsShopOverrides)end
+            if value and value.getBedwarsShopOverrides then modules.override=callGame(value.getBedwarsShopOverrides)end
         end
         if not modules.shop then
             local value=loadModule({"TS","games","bedwars","shop","bedwars-shop"})
@@ -15851,6 +15792,10 @@ do
         if not modules.inventory then
             local value=loadModule({"TS","inventory","inventory-util"})
             modules.inventory=value and value.InventoryUtil
+        end
+        if not modules.store then
+            local value=loadModule({"TS","ui","store"})
+            modules.store=value and value.ClientStore or ClientStore or paClientStore
         end
         if not modules.teamMeta then
             local value=loadModule({"TS","games","bedwars","team-upgrade","team-upgrade-meta"})
@@ -15872,16 +15817,26 @@ do
             local existing=items[name]
             items[name]={amount=tonumber(amount)or existing and existing.amount or 1,tool=tool or existing and existing.tool}
         end
-        if modules.inventory and modules.inventory.getInventory then
-            local ok,data=pcall(modules.inventory.getInventory,Player)
-            if ok and type(data)=="table"then
-                for _,item in pairs(data.items or{})do if type(item)=="table"then add(item.itemType,item.amount,item.tool)end end
-                for _,item in pairs(data.armor or{})do
-                    if typeof(item)=="Instance"then add(item.Name,1,item)
-                    elseif type(item)=="table"then add(item.itemType,1,item.tool)
-                    elseif type(item)=="string"then add(item,1)end
-                end
+        local function readData(data)
+            if type(data)~="table"then return end
+            for _,item in pairs(data.items or{})do if type(item)=="table"then add(item.itemType,item.amount,item.tool)end end
+            for _,item in pairs(data.armor or{})do
+                if typeof(item)=="Instance"then add(item.Name,1,item)
+                elseif type(item)=="table"then add(item.itemType,1,item.tool)
+                elseif type(item)=="string"then add(item,1)end
             end
+            if type(data.hand)=="table"then add(data.hand.itemType,data.hand.amount,data.hand.tool)end
+        end
+        if modules.store then
+            pcall(function()
+                local state=modules.store:getState()
+                local stateInventory=state.Inventory
+                if stateInventory then readData(stateInventory.inventory or stateInventory.observedInventory)end
+            end)
+        end
+        if modules.inventory and modules.inventory.getInventory then
+            local ok,data=callGame(modules.inventory.getInventory,Player)
+            if ok then readData(data)end
         end
         local inv=FWNoModules.GetPrivateInventory(Player)
         if inv then for _,item in ipairs(inv:GetChildren())do add(item.Name,item:GetAttribute("Amount"),item)end end
@@ -15914,11 +15869,11 @@ do
         local character=Player.Character
         local root=character and character:FindFirstChild("HumanoidRootPart")
         local humanoid=character and character:FindFirstChildOfClass("Humanoid")
-        if not root or not humanoid or humanoid.Health<=0 then return nil end
+        if not root or not humanoid or humanoid.Health<=0 then return nil,"Waiting for a living character"end
         resolve()
-        if not modules.shop or type(modules.shop.getShopItem)~="function"then return nil end
+        if not modules.shop then return nil,"Shop module unavailable: "..tostring(loadError or"not replicated yet")end
         local itemShop,upgradeShop=shopIds(root)
-        if not itemShop and not upgradeShop then return nil end
+        if not itemShop and not upgradeShop then return nil,"Move within 20 studs of an item or upgrade shop"end
         local kits={}
         for _,attribute in ipairs({"PlayingAsKit","PlayingAsKits","Kit"})do
             local value=Player:GetAttribute(attribute)
@@ -15929,22 +15884,46 @@ do
         end
         local upgrades={}
         local queue=G.Services.Workspace:GetAttribute("QueueType")
-        if ClientStore then
+        if modules.store then
             pcall(function()
-                local state=ClientStore:getState()
+                local state=modules.store:getState()
                 queue=state.Game and state.Game.queueType or queue
                 local data=state.Bedwars and state.Bedwars.teamUpgrades or{}
                 local team=Player:GetAttribute("Team")
                 upgrades=data[team]or data[tostring(team)]or data
             end)
         end
+        local resolvedOffers={}
+        local fallbackShop
+        local function offer(name)
+            if resolvedOffers[name]~=nil then return resolvedOffers[name]or nil end
+            local item
+            local lookup=modules.shop.getShopItem
+            if type(lookup)=="function"then
+                local ok,result=callGame(lookup,name,Player,{shopId=itemShop})
+                if ok then item=result else fail(result)end
+                if type(item)~="table"then
+                    ok,result=callGame(lookup,name,Player)
+                    if ok then item=result else fail(result)end
+                end
+            end
+            if type(item)~="table"then
+                if fallbackShop==nil then
+                    local ok,result=callGame(function()return modules.shop.getShop(Player)end)
+                    fallbackShop=ok and type(result)=="table"and result or{}
+                end
+                for _,candidate in pairs(fallbackShop)do if type(candidate)=="table"and candidate.itemType==name then item=candidate;break end end
+                if not item and type(modules.shop.ShopItems)=="table"then
+                    for _,candidate in pairs(modules.shop.ShopItems)do if type(candidate)=="table"and candidate.itemType==name then item=candidate;break end end
+                end
+            end
+            resolvedOffers[name]=type(item)=="table"and item or false
+            return type(item)=="table"and item or nil
+        end
         return{alive=true,items=inventorySnapshot(),kits=kits,upgrades=upgrades,teamMeta=modules.teamMeta,
             queue=queue,itemShop=itemShop,upgradeShop=upgradeShop,
             attribute=function(name)return Player:GetAttribute(name)end,
-            offer=function(name)
-                local ok,item=pcall(modules.shop.getShopItem,name,Player,{shopId=itemShop})
-                return ok and item or nil
-            end,
+            offer=offer,
         }
     end
     local function equip(plan,active)
@@ -15984,10 +15963,39 @@ do
             return PurchaseItem:InvokeServer({shopItem=plan.item,shopId=plan.shopId})
         end,
     })
+    AutoBuy:CreateButton("Enable Sword + Armor Buying",function()
+        AutoBuy.UpdateFunctions["Auto Upgrade Swords"](true)
+        AutoBuy.UpdateFunctions["Auto Upgrade Armor"](true)
+    end)
+    AutoBuy:CreateButton("Print Auto Buy Report",function()
+        local buyer=FWNoModules.AutoBuyer
+        print("[Auto Buy] Status: "..tostring(buyer.Status))
+        print("[Auto Buy] Sent="..buyer.Sent.." | Successful="..buyer.Succeeded.." | Last="..tostring(buyer.LastPurchase))
+        if buyer.LastError then print("[Auto Buy] Last failure: "..buyer.LastError)end
+        for name,value in pairs(AutoBuy.Values)do print("[Auto Buy] "..name.."="..tostring(value))end
+        local ok,ctx,reason=pcall(context)
+        if not ok then warn("[Auto Buy] "..tostring(ctx));return end
+        if not ctx then print("[Auto Buy] "..tostring(reason));return end
+        print("[Auto Buy] Item shop="..tostring(ctx.itemShop).." | Upgrade shop="..tostring(ctx.upgradeShop).." | Queue="..tostring(ctx.queue))
+        for _,name in ipairs({"iron","diamond","emerald","wood_sword","wood_dao","stone_dao","iron_dao","iron_chestplate"})do
+            print("[Auto Buy] Inventory "..name.."="..tostring(ctx.items[name]and ctx.items[name].amount or 0))
+        end
+        for _,name in ipairs({"stone_sword","stone_dao","leather_chestplate","wool_white"})do
+            local item=ctx.offer(name)
+            print("[Auto Buy] Shop "..name.."="..tostring(item and item.price).." "..tostring(item and item.currency))
+        end
+        if loadError then print("[Auto Buy] Module/lookup detail: "..loadError)end
+    end)
     FWNoModules.OnCleanup(FWNoModules.AutoBuyer.Stop)
     AutoBuy.Callbacks.OnToggle=function(state)
         loops["auto buy"]=state
-        if state then FWNoModules.AutoBuyer.Start()else FWNoModules.AutoBuyer.Stop()end
+        if state then
+            local values=AutoBuy.Values
+            if not(values["Auto Buy Wool"]or values["Auto Upgrade Swords"]or values["Auto Upgrade Armor"]or values["Auto Team Upgrades"])then
+                NotificationSystem.Notify("Auto Buy","Choose what to buy in its settings. Use Enable Sword + Armor Buying for a quick setup.",5)
+            end
+            FWNoModules.AutoBuyer.Start()
+        else FWNoModules.AutoBuyer.Stop()end
     end
 end
 
@@ -16650,7 +16658,6 @@ FWNoModules.GatedKitJob("auto lani",AutoLani,function()
 end,.5)
 speedConnection = nil
 speedRetryConn = nil
-consumingPotion = false 
 
 targetSpeed = 20
 lastValidSpeed = 20
@@ -16761,24 +16768,7 @@ Speed.Callbacks.OnToggle = function(value)
 			elseif cachedChar:GetAttribute("SpeedBoost") == 1.5 then
 				targetSpeed = 33
 				hasLegitBoost = true
-			elseif FWNoModules.GetPrivateInventory(Player) and FWNoModules.GetPrivateInventory(Player):FindFirstChild("speed_potion") then
-				targetSpeed = 33
-				hasLegitBoost = true
 
-				if not consumingPotion then
-					consumingPotion = true
-					NotificationSystem.Notify("Speed Potion", "Consuming speed potion...", 2)
-
-					task.spawn(function()
-						local currentInventory = FWNoModules.GetPrivateInventory(Player)
-                        local potion = currentInventory and currentInventory:FindFirstChild("speed_potion")
-                        if potion then
-                            G.Services.RS.rbxts_include.node_modules["@rbxts"].net.out._NetManaged.ConsumeItem:InvokeServer({item = potion})
-                        end
-						task.wait(1) 
-						consumingPotion = false
-					end)
-				end
 			end
 
 			if Speed.Values["Speed Booster"] then
@@ -19072,19 +19062,24 @@ end
 
 -- ===== CUSTOM HP BAR =====
 hpBarGui, hpBarBg, hpBarFill, hpBarTarget = nil, nil, nil, nil
+local nkHpTween,nkHpLastFill,nkHpLastPercent
 
 function hpBarColor(pct)
 	return Color3.fromHSV(math.clamp(pct, 0, 1) * 0.33, 0.75, 0.95)
 end
 
 function destroyHpBarNow()
+    if nkHpTween then nkHpTween:Cancel();nkHpTween=nil end
+    nkHpLastFill,nkHpLastPercent=nil,nil
 	if hpBarGui then pcall(function() hpBarGui:Destroy() end) end
 	hpBarGui = nil; hpBarBg = nil; hpBarFill = nil; hpBarTarget = nil
 end
 
 function hideHpBar()
 	if not hpBarGui then return end
-	hb_gui = hpBarGui; hb_bg = hpBarBg; hb_fill = hpBarFill
+    if nkHpTween then nkHpTween:Cancel();nkHpTween=nil end
+    nkHpLastFill,nkHpLastPercent=nil,nil
+	local hb_gui,hb_bg,hb_fill = hpBarGui,hpBarBg,hpBarFill
 	hpBarGui = nil; hpBarBg = nil; hpBarFill = nil; hpBarTarget = nil
 	if not hb_gui.Parent then
 		pcall(function() hb_gui:Destroy() end)
@@ -19154,12 +19149,15 @@ function updateCustomHpBar(block)
 		end
 	end
 	if type(hb_max) ~= "number" or type(hb_cur) ~= "number" or hb_max <= 0 then return end
-	hb_pct = math.clamp(hb_cur / hb_max, 0, 1)
+	local hb_pct = math.clamp(hb_cur / hb_max, 0, 1)
+    if nkHpLastFill==hpBarFill and nkHpLastPercent==hb_pct then return end
+    nkHpLastFill,nkHpLastPercent=hpBarFill,hb_pct
+    if nkHpTween then nkHpTween:Cancel()end
 	pcall(function()
-		FWNoModules.OwnTween(TweenService:Create(hpBarFill, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		nkHpTween=FWNoModules.OwnTween(TweenService:Create(hpBarFill, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
 			Size = UDim2.new(hb_pct, -2, 1, -2),
 			BackgroundColor3 = hpBarColor(hb_pct)
-		})):Play()
+		}));nkHpTween:Play()
 	end)
 end
 
@@ -19395,9 +19393,10 @@ function nkEvalTarget(target, char, range, isBed)
 				hpSum = 0
 				for i = 0, 5 do
 					pt = target.Position + dir * (half + 1.5 + i*3) + off
-					if cellSolid(pt, char) then
+					local probe=blockAtPoint(pt,char)
+                    if probe then
 						gp = nkGridOf(pt)
-						inst = blockAtPoint(pt, char)
+						inst = probe
 						hpSum = hpSum + nkCellHealth(gp, inst)
 						table.insert(cells, gp)
 					else
@@ -19434,9 +19433,10 @@ function nkEvalTarget(target, char, range, isBed)
 			hpSum = 0
 			for i = 0, 5 do
 				pt = target.Position + dirV * (half + 1.5 + i*3)
-				if cellSolid(pt, char) then
+				local probe=blockAtPoint(pt,char)
+                    if probe then
 					gp = nkGridOf(pt)
-					inst = blockAtPoint(pt, char)
+					inst = probe
 					hpSum = hpSum + nkCellHealth(gp, inst)
 					table.insert(cells, gp)
 				else
@@ -20422,150 +20422,209 @@ Swim.Callbacks.OnToggle = function (state)
 
 	toggleAirSwim(loops["swim"])
 end
-nofall = { on = false, conn = nil }
-nfTrackedVel = 0
-nfGroundHitRemote = nil
-nfStateChangedConns = {}
-nfCharAddedConn = nil
-
--- Resolve the GroundHit remote used by Bedwars to register landing
-pcall(function()
-	-- Try to find the KnitClient and the GroundHit remote
-	if not KnitClient then
-		KnitClient = require(G.Services.RS.rbxts_include.node_modules["@easy-games"].knit.src).KnitClient
-	end
-
-	-- The remote is usually inside the ReplicatedStorage net folder
-	NetFolder = G.Services.RS:FindFirstChild("rbxts_include") and G.Services.RS.rbxts_include:FindFirstChild("node_modules") and G.Services.RS.rbxts_include.node_modules:FindFirstChild("@rbxts") and G.Services.RS.rbxts_include.node_modules["@rbxts"]:FindFirstChild("net") and G.Services.RS.rbxts_include.node_modules["@rbxts"].net:FindFirstChild("out") and G.Services.RS.rbxts_include.node_modules["@rbxts"].net.out:FindFirstChild("_NetManaged")
-
-	if NetFolder then
-		nfGroundHitRemote = NetFolder:FindFirstChild("GroundHit")
-	end
-
-	-- Fallback: If the remote name is different, search the Events folder
-	if not nfGroundHitRemote then
-		EventsFolder = G.Services.RS:FindFirstChild("events-@easy-games/game-core:shared/game-core-networking@getEvents.Events")
-		if EventsFolder then
-			nfGroundHitRemote = EventsFolder:FindFirstChild("GroundHit")
-		end
-	end
-end)
-
-function nfDisableStateConnections()
-	for _, conn in ipairs(nfStateChangedConns) do
-		pcall(function() conn:Disable() end)
-	end
-	nfStateChangedConns = {}
+-- Non-yielding No Fall: one cushion, one guarded render restore, real landings only.
+function FWNoModules.CreateNoFallController(deps)
+    local api={pending=nil,falling=false,protected=false,tracked=0,lastReport=-math.huge,lastSuppress=-math.huge,Cushions=0,Reports=0}
+    local character,root,humanoid
+    local saved={}
+    local function resetFall()api.falling=false;api.protected=false;api.tracked=0 end
+    function api.Restore()
+        local pending=api.pending
+        api.pending=nil
+        if not pending then return end
+        local current=deps.Snapshot()
+        if current and current.alive and current.character==pending.character and current.root==pending.root and current.humanoid==pending.humanoid and current.velocity==pending.cushion then
+            deps.WriteVelocity(pending.root,pending.original)
+        end
+    end
+    function api.Step()
+        -- A missed render event cannot leave a second overlapping operation.
+        if api.pending then api.Restore()end
+        local current=deps.Snapshot()
+        if not deps.Enabled()or deps.Paused()or not current or not current.alive then
+            resetFall();return
+        end
+        if current.character~=character or current.root~=root or current.humanoid~=humanoid then
+            character,root,humanoid=current.character,current.root,current.humanoid
+            resetFall();api.lastSuppress=-math.huge
+        end
+        local velocity=current.velocity
+        local y=velocity and velocity.Y
+        if type(y)~='number'or y~=y or math.abs(y)==math.huge then resetFall();return end
+        local now=deps.Clock()
+        if current.floorGround and math.abs(y)<=5 then
+            if api.falling and api.protected then
+                -- No synthetic GroundHit while the character is still in the air.
+                if not deps.IsGrounded(current)then return end
+                if now-api.lastReport>=.1 then
+                    api.lastReport=now
+                    local ok,result=pcall(deps.Report,current,velocity)
+                    if ok and result~=false then api.Reports+=1
+                    elseif not ok then api.LastError=tostring(result)end
+                end
+            end
+            resetFall();return
+        end
+        if y>5 then resetFall();return end
+        if y< -1 or not current.floorGround then api.falling=true end
+        local percent=tonumber(deps.DamagePercent())or 0
+        if percent~=percent or math.abs(percent)==math.huge then percent=0 end
+        local threshold=-(45+math.clamp(percent,0,100)*.75)
+        api.tracked=y
+        if y>=threshold then return end
+        if now-api.lastSuppress>=.5 then
+            deps.Suppress(current.humanoid);api.lastSuppress=now
+        end
+        local cushion=deps.Cushion(velocity)
+        deps.WriteVelocity(current.root,cushion)
+        saved.character,saved.root,saved.humanoid=current.character,current.root,current.humanoid
+        saved.original,saved.cushion=velocity,cushion
+        api.pending=saved
+        api.protected=true;api.Cushions+=1
+        -- Observers must see the safe velocity before they see Landed.
+        local ok,problem=pcall(deps.Land,current.humanoid)
+        if not ok then api.LastError=tostring(problem)end
+    end
+    function api.Stop()
+        api.Restore();resetFall()
+        character,root,humanoid=nil,nil,nil
+    end
+    return api
 end
 
-function nfEnableStateConnections(hum)
-	nfDisableStateConnections()
-	if getconnections then
-		for _, v in ipairs(getconnections(hum.StateChanged)) do
-			table.insert(nfStateChangedConns, v)
-			pcall(function() v:Disable() end)
-		end
-	end
-end
-
-function nofallLoop()
-	if not nofall.on then return end
-	if loops["fly"] or loops["swim"] then return end
-
-	char = Player.Character
-	hrp = char and char:FindFirstChild("HumanoidRootPart")
-	hum = char and char:FindFirstChildOfClass("Humanoid")
-
-	if not hrp or not hum or hum.Health <= 0 then 
-		nfTrackedVel = 0
-		return 
-	end
-
-	-- Get the Damage Percentage from the slider (0 to 100)
-	damagePct = tonumber(NoFall.Values["Damage Percent"]) or 0
-
-	-- CatVape Logic: threshold = -(45 + (Damage.Value * 0.75))
-	-- If Damage is 0%, threshold is -45 (save from all falls).
-	-- If Damage is 100%, threshold is -120 (only save from extreme falls).
-	threshold = -(45 + (damagePct * 0.75))
-
-	velo = hrp.AssemblyLinearVelocity
-
-	-- Check if we are falling faster than the threshold
-	if nfTrackedVel < threshold then
-		-- 1. Force the Humanoid state to Landed so the client doesn't apply damage
-		pcall(function() hum:ChangeState(Enum.HumanoidStateType.Landed) end)
-
-		-- 2. Briefly set velocity to a safe landing speed (2.5), then restore it
-		-- This tricks the client physics into thinking we landed softly without changing gravity
-		originalVelo = velo
-		pcall(function() hrp.AssemblyLinearVelocity = Vector3.new(velo.X, 2.5, velo.Z) end)
-
-		-- Wait a tiny bit for the state change to register (CatVape uses PreRender:Wait())
-		G.Services.RunService.PreRender:Wait()
-
-		-- Restore original velocity so we don't float or lose momentum
-		pcall(function() hrp.AssemblyLinearVelocity = originalVelo end)
-
-		-- 3. Fire the GroundHit remote to tell the server we landed safely
-		if nfGroundHitRemote then
-			pcall(function()
-				-- The remote expects: (nil, velocityVector, serverTime)
-				nfGroundHitRemote:FireServer(nil, Vector3.new(0, nfTrackedVel, 0), G.Services.Workspace:GetServerTimeNow())
-			end)
-		end
-	end
-
-	-- Track the Y velocity for the next frame
-	nfTrackedVel = velo.Y
-end
-
-NoFall = Combat:CreateButton("No Fall", nil, true)
-NoFall:CreateSlider("Damage Percent", 0, 100, 0, nil, 1)
-
-NoFall.Callbacks.OnToggle = function(state)
-	loops["nofall"] = state
-	nofall.on = state
-	nfTrackedVel = 0
-
-	if state then
-		-- Enable the loop using PostSimulation (exactly like CatVape)
-		if not nofall.conn then 
-			nofall.conn = FWNoModules.Connect(G.Services.RunService.PostSimulation, nofallLoop) 
-		end
-
-		-- Disable StateChanged connections to prevent default fall damage logic
-		if Player.Character and Player.Character:FindFirstChildOfClass("Humanoid") then
-			nfEnableStateConnections(Player.Character:FindFirstChildOfClass("Humanoid"))
-		end
-
-		-- Re-enable connections when character respawns
-		if nfCharAddedConn then nfCharAddedConn:Disconnect() end
-		nfCharAddedConn = FWNoModules.Connect(Player.CharacterAdded, function(newChar)
-			if not loops["nofall"] then return end
-			newHum = newChar:WaitForChild("Humanoid", 5)
-			if newHum then
-				task.wait(0.5) -- Wait for animator to load
-				if loops["nofall"] then
-					nfEnableStateConnections(newHum)
-				end
-			end
-		end)
-	else
-		-- Disconnect the loop
-		if nofall.conn then 
-			nofall.conn:Disconnect()
-			nofall.conn = nil 
-		end
-
-		-- Re-enable StateChanged connections
-		nfDisableStateConnections()
-
-		if nfCharAddedConn then 
-			nfCharAddedConn:Disconnect()
-			nfCharAddedConn = nil
-		end
-	end
+nofall={on=false,conn=nil,renderConn=nil,charAdded=nil,charRemoving=nil,childAdded=nil}
+NoFall=Combat:CreateButton('No Fall',nil,true)
+NoFall:CreateSlider('Damage Percent',0,100,0,nil,1)
+do
+    local run=G.Services.RunService
+    local world=G.Services.Workspace
+    local disabled={}
+    local boundHumanoid
+    local remote,nextRemote=nil,0
+    local groundParams=RaycastParams.new()
+    groundParams.FilterType=Enum.RaycastFilterType.Exclude
+    groundParams.IgnoreWater=true
+    groundParams.RespectCanCollide=true
+    local function disconnect(connection)if connection then FWNoModules.ReleaseConnection(connection)end end
+    local function restoreListeners()
+        for connection in pairs(disabled)do pcall(function()connection:Enable()end)end
+        table.clear(disabled);boundHumanoid=nil
+    end
+    local function suppress(humanoid)
+        if boundHumanoid~=humanoid then restoreListeners();boundHumanoid=humanoid end
+        if type(getconnections)~='function'then return end
+        local ok,connections=pcall(getconnections,humanoid.StateChanged)
+        if not ok or type(connections)~='table'then return end
+        for _,connection in ipairs(connections)do
+            if not disabled[connection]then
+                local changed=false
+                pcall(function()
+                    if connection.Enabled~=false then connection:Disable();changed=true end
+                end)
+                if changed then disabled[connection]=true end
+            else
+                pcall(function()if connection.Enabled==true then connection:Disable()end end)
+            end
+        end
+    end
+    local stateSnapshot={}
+    local function snapshot()
+        local character=Player.Character
+        local root=character and character:FindFirstChild('HumanoidRootPart')
+        local humanoid=character and character:FindFirstChildOfClass('Humanoid')
+        if not root or not humanoid then return nil end
+        stateSnapshot.character,stateSnapshot.root,stateSnapshot.humanoid=character,root,humanoid
+        stateSnapshot.alive=root.Parent~=nil and humanoid.Health>0
+        stateSnapshot.velocity=root.AssemblyLinearVelocity;stateSnapshot.floorGround=humanoid.FloorMaterial~=Enum.Material.Air
+        return stateSnapshot
+    end
+    local function findRemote()
+        if remote and remote.Parent then return remote end
+        if os.clock()<nextRemote then return nil end
+        nextRemote=os.clock()+1
+        local folder=G.Services.RS
+        for _,name in ipairs({'rbxts_include','node_modules','@rbxts','net','out','_NetManaged'})do folder=folder and folder:FindFirstChild(name)end
+        remote=folder and folder:FindFirstChild('GroundHit')
+        if not remote then
+            local events=G.Services.RS:FindFirstChild('events-@easy-games/game-core:shared/game-core-networking@getEvents.Events')
+            remote=events and events:FindFirstChild('GroundHit')
+        end
+        return remote
+    end
+    local controller=FWNoModules.CreateNoFallController({
+        Enabled=function()return nofall.on and FWNoModules.Runtime.active end,
+        Paused=function()return loops['fly']or loops['swim']end,
+        Clock=os.clock,Snapshot=snapshot,DamagePercent=function()return NoFall.Values['Damage Percent']end,
+        Cushion=function(v)return Vector3.new(v.X,2.5,v.Z)end,
+        WriteVelocity=function(root,v)root.AssemblyLinearVelocity=v end,
+        Land=function(humanoid)humanoid:ChangeState(Enum.HumanoidStateType.Landed)end,
+        Suppress=suppress,
+        IsGrounded=function(current)
+            local humanoid,root=current.humanoid,current.root
+            if humanoid.FloorMaterial==Enum.Material.Air then return false end
+            local standing=(tonumber(humanoid.HipHeight)or 2)+root.Size.Y*.5
+            if humanoid.RigType==Enum.HumanoidRigType.R6 then
+                local leg=current.character:FindFirstChild('Left Leg')or current.character:FindFirstChild('Right Leg')
+                standing+=leg and leg.Size.Y or 2
+            end
+            groundParams.FilterDescendantsInstances={current.character}
+            local hit=world:Raycast(root.Position,Vector3.new(0,-math.max(standing+.65,1),0),groundParams)
+            return hit~=nil and hit.Normal.Y>.1
+        end,
+        Report=function(current,velocity)
+            local landing=findRemote()
+            if not landing or not landing:IsA('RemoteEvent')then return false end
+            -- Use the observed safe contact velocity; never the old falling speed.
+            landing:FireServer(nil,Vector3.new(0,velocity.Y,0),world:GetServerTimeNow())
+            return true
+        end,
+    })
+    nofall.controller=controller
+    local function step()
+        local ok,problem=pcall(controller.Step)
+        if not ok then controller.LastError=tostring(problem)end
+    end
+    local function restore()
+        local ok,problem=pcall(controller.Restore)
+        if not ok then controller.LastError=tostring(problem)end
+    end
+    local function bindCharacter(character)
+        disconnect(nofall.childAdded);nofall.childAdded=nil
+        controller.Stop();restoreListeners()
+        if not nofall.on or Player.Character~=character then return end
+        local humanoid=character:FindFirstChildOfClass('Humanoid')
+        if humanoid then suppress(humanoid)
+        else
+            nofall.childAdded=FWNoModules.Connect(character.ChildAdded,function(child)
+                if child:IsA('Humanoid')and nofall.on and Player.Character==character then
+                    disconnect(nofall.childAdded);nofall.childAdded=nil;suppress(child)
+                end
+            end)
+        end
+    end
+    local function stop()
+        nofall.on=false
+        disconnect(nofall.conn);disconnect(nofall.renderConn);disconnect(nofall.charAdded);disconnect(nofall.charRemoving);disconnect(nofall.childAdded)
+        nofall.conn,nofall.renderConn,nofall.charAdded,nofall.charRemoving,nofall.childAdded=nil,nil,nil,nil,nil
+        controller.Stop();restoreListeners()
+    end
+    FWNoModules.OnCleanup(stop)
+    NoFall.Callbacks.OnToggle=function(state)
+        stop();loops['nofall']=state;nofall.on=state
+        if not state then return end
+        nofall.charAdded=FWNoModules.Connect(Player.CharacterAdded,bindCharacter)
+        nofall.charRemoving=FWNoModules.Connect(Player.CharacterRemoving,function()controller.Stop();restoreListeners();disconnect(nofall.childAdded);nofall.childAdded=nil end)
+        if Player.Character then bindCharacter(Player.Character)end
+        nofall.conn=FWNoModules.Connect(run.PostSimulation,step)
+        nofall.renderConn=FWNoModules.Connect(run.PreRender,restore)
+    end
+    NoFall:CreateButton('Print No Fall Report',function()
+        local current=snapshot()
+        print('[No Fall] Enabled='..tostring(nofall.on)..' | Cushions='..controller.Cushions..' | Real landing reports='..controller.Reports)
+        if current then print('[No Fall] Vertical speed='..current.velocity.Y..' | Floor contact='..tostring(current.floorGround)..' | Health='..current.humanoid.Health)end
+        if controller.LastError then print('[No Fall] Last client error: '..controller.LastError)end
+        print('[No Fall] Local diagnostics only. Damage applied independently by the server cannot be guaranteed away by this client.')
+    end)
 end
 
 -- clean up a previous (flingy) version if this block is re-executed
@@ -21237,7 +21296,8 @@ function paHasLOS(origin, model, rootPart)
 end
 
 function paConsider(model, h, v, myPos)
-	if not paHasLOS(myPos, model, h) then return end
+    local distance=(myPos-h.Position).Magnitude
+    if pap_bd and distance>=pap_bd then return end
 	considerMode = ProjectileAura.Values["Mode"] or "Blatant"
 	if considerMode ~= "Blatant" and considerMode ~= "Legit" then considerMode = "Blatant" end
 	if considerMode == "Legit" then
@@ -21249,8 +21309,8 @@ function paConsider(model, h, v, myPos)
 		toT = h.Position - camPos
 		if toT.Magnitude > 0.001 and camDir:Dot(toT.Unit) < cosTh then return end
 	end
-	pap_d = (myPos - h.Position).Magnitude
-	if not pap_bd or pap_d < pap_bd then pap_best, pap_bd, pap_bh, pap_bv = model, pap_d, h, v end
+    if not paHasLOS(myPos,model,h)then return end
+    pap_best,pap_bd,pap_bh,pap_bv=model,distance,h,v
 end
 
 function paPickTarget(myPos)
@@ -21801,9 +21861,8 @@ function updateEntityCache()
 		end
 	end
 
-	local workspaceChildren = G.Services.Workspace:GetChildren()
-	for _, inst in ipairs(workspaceChildren) do
-		if inst:FindFirstChildOfClass("Humanoid") and not G.Services.Players:GetPlayerFromCharacter(inst) then
+	for inst,humanoid in pairs(FWNoModules.GetWorldIndex().Humanoids)do
+		if inst.Parent==G.Services.Workspace and humanoid.Parent==inst and not G.Services.Players:GetPlayerFromCharacter(inst) then
 			table.insert(LocalCache.npcs, inst)
 		end
 	end
@@ -26306,190 +26365,117 @@ VulcanAimbot.Callbacks.OnToggle = function(state)
 end
 
 
-pickup_cs = game:GetService("CollectionService")
-pickup_rs = (typeof(paRS) == "Instance") and paRS or G.Services.RS
-pickup_remote = nil
-pcall(function()
-	pickup_remotes = require(pickup_rs:WaitForChild("TS", 4):WaitForChild("remotes", 4)).default
-	pickup_remote = pickup_remotes.Client:Get("PickupItemDrop")
-end)
-pickup_gen = 0
-qc_spawnTimes = {}
-
-ResourceCollector = Utility:CreateButton("Resource Collector", nil, true)
-ResourceCollector:CreateSlider("Pickup Range", 1, 10, 6, function(val)
-	if loops["resource collector"] then
-		pcall(function() Player:SetAttribute("ResourcePickupRange", val) end)
-	end
-end, 1)
-
-ResourceCollector.Callbacks.OnToggle = function(state)
-	loops["resource collector"] = state
-	if state then
-		pcall(function() Player:SetAttribute("ResourcePickupRange", ResourceCollector.Values["Pickup Range"] or 6) end)
-		pickup_gen = pickup_gen + 1
-		rc_myGen = pickup_gen
-		task.spawn(function()
-			while loops["resource collector"] and rc_myGen == pickup_gen do
-				task.wait(0.1)
-				pcall(function()
-					rc_char = Player.Character
-					rc_hrp = rc_char and rc_char:FindFirstChild("HumanoidRootPart")
-					if not rc_hrp then return end
-					rc_range = ResourceCollector.Values["Pickup Range"] or 6
-					rc_items = pickup_cs:GetTagged("ItemDrop")
-					rc_count = 0
-					for _, rc_item in ipairs(rc_items) do
-						if rc_count >= 5 then break end
-						if rc_item and rc_item.Parent then
-							rc_dist = (rc_hrp.Position - rc_item.Position).Magnitude
-							if rc_dist <= rc_range then
-								rc_ready = rc_item:GetAttribute("PickupReadyTime")
-								if rc_ready ~= nil and rc_ready < G.Services.Workspace:GetServerTimeNow() then
-									rc_last = rc_item:GetAttribute("ClientPickupAttemptTime")
-									if rc_last == nil or tick() - rc_last > 0.3 then
-										rc_item:SetAttribute("ClientPickupAttemptTime", tick())
-										if pickup_remote then
-											pcall(function() pickup_remote:CallServer({ itemDrop = rc_item }) end)
-											local pickup = FWNoModules.OwnInstance(Instance.new("Sound"))
-											pickup.SoundId = "rbxassetid://6768578304"
-											pickup.Volume = 1
-											pickup.Parent = workspace
-										end
-										rc_count = rc_count + 1
-									end
-								end
-							end
-						end
-					end
-				end)
-			end
-		end)
-	else
-		pcall(function() Player:SetAttribute("ResourcePickupRange", nil) end)
-		pickup_gen = pickup_gen + 1
-	end
+-- Resource Collector and QuickCollect share discovery, cooldowns and in-flight work.
+function FWNoModules.CreatePickupWorker(deps)
+    local api={Items={}}
+    local job,added,removed
+    local elapsed=0
+    local generation=0
+    local pending={}
+    local activeCount=0
+    local function step(dt)
+        local opts=deps.Options()
+        if not opts.resource and not opts.quick then return end
+        elapsed+=dt or .05
+        if not opts.quick and elapsed+.00001<.1 then return end
+        elapsed=0
+        local position=deps.Position();if not position then return end
+        local now=deps.Clock()
+        local ready=deps.ServerTime()
+        for item,request in pairs(pending)do
+            if now>=request.deadline then
+                if deps.Cancel and request.thread then pcall(deps.Cancel,request.thread)end
+                pending[item]=nil;activeCount-=1
+            end
+        end
+        local sent=0
+        for item,record in pairs(api.Items)do
+            if sent>=5 or activeCount>=5 then break end
+            if deps.Exists(item)and not pending[item]and now-record.last>=(opts.quick and .1 or .3)and(not opts.quick or now-record.spawn>=(opts.delay or 0))then
+                local can=opts.quick or deps.Ready(item,ready)
+                if can and deps.Near(item,position,opts.range or 6)then
+                    record.last=now;activeCount+=1;sent+=1
+                    local token=generation
+                    local request={deadline=now+3}
+                    pending[item]=request
+                    request.thread=deps.Spawn(function()
+                        if token~=generation then return end
+                        local ok,result=pcall(deps.Purchase,item)
+                        if token~=generation or pending[item]~=request then return end
+                        pending[item]=nil;activeCount-=1
+                        local current=deps.Options()
+                        if ok and result~=false and(current.quick or current.resource)and deps.Sound then deps.Sound()end
+                    end)
+                end
+            end
+        end
+    end
+    function api.Stop()
+        generation+=1
+        if job then deps.Disconnect(job);job=nil end
+        if added then deps.Disconnect(added);added=nil end
+        if removed then deps.Disconnect(removed);removed=nil end
+        for _,request in pairs(pending)do if deps.Cancel and request.thread then pcall(deps.Cancel,request.thread)end end
+        table.clear(api.Items);pending={};activeCount=0;elapsed=0
+    end
+    function api.Sync()
+        local opts=deps.Options()
+        if not opts.resource and not opts.quick then api.Stop();return end
+        if job then return end
+        local function add(item)if not api.Items[item]then api.Items[item]={spawn=deps.Clock(),last=-math.huge}end end
+        added=deps.Added(add)
+        removed=deps.Removed(function(item)api.Items[item]=nil end)
+        for _,item in ipairs(deps.List())do add(item)end
+        job=deps.Job(step)
+    end
+    return api
 end
-
+ResourceCollector = Utility:CreateButton("Resource Collector", nil, true)
+ResourceCollector:CreateSlider("Pickup Range",1,10,6,function(val)
+    if loops["resource collector"]then Player:SetAttribute("ResourcePickupRange",val)end
+end,1)
 QuickCollect = Utility:CreateButton("QuickCollect", nil, true)
-QuickCollect:CreateSlider("Pickup Delay", 0, 0.3, 0, nil, 0.05)
-
-qc_cs = game:GetService("CollectionService")
-qc_rs = game:GetService("ReplicatedStorage")
-qc_player = game:GetService("Players").LocalPlayer
-
-qc_spawnTimes = {}
-qc_connAdded = nil
-qc_connRemoved = nil
-qc_loopConn = nil
-pickup_gen = (pickup_gen or 0)
-
-qc_netManaged = qc_rs:WaitForChild("rbxts_include"):WaitForChild("node_modules"):WaitForChild("@rbxts"):WaitForChild("net"):WaitForChild("out"):WaitForChild("_NetManaged")
-qc_pickupRemote = qc_netManaged:WaitForChild("PickupItemDrop")
-
-QuickCollect.Callbacks.OnToggle = function(state)
-	loops["quickcollect"] = state
-	pickup_gen = pickup_gen + 1
-	qc_myGen = pickup_gen
-
-	-- Clean up any existing connections to prevent memory leaks
-	if qc_connAdded then qc_connAdded:Disconnect(); qc_connAdded = nil end
-	if qc_connRemoved then qc_connRemoved:Disconnect(); qc_connRemoved = nil end
-	if qc_loopConn then qc_loopConn:Disconnect(); qc_loopConn = nil end
-
-	if state then
-		-- 1. Track spawn times when item drops appear via CollectionService
-		qc_connAdded = FWNoModules.Connect(qc_cs:GetInstanceAddedSignal("ItemDrop"), function(qc_item)
-			qc_spawnTimes[qc_item] = tick()
-		end)
-
-		qc_connRemoved = FWNoModules.Connect(qc_cs:GetInstanceRemovedSignal("ItemDrop"), function(qc_item)
-			qc_spawnTimes[qc_item] = nil
-			pcall(function() qc_item:SetAttribute("ClientPickupAttemptTime", nil) end)
-		end)
-
-		-- Populate items already existing in the world
-		for _, qc_item in ipairs(qc_cs:GetTagged("ItemDrop")) do
-			if not qc_spawnTimes[qc_item] then
-				qc_spawnTimes[qc_item] = tick()
-			end
-		end
-
-		-- 2. Heartbeat-driven check (Optimized to skip frames if character is missing)
-		qc_lastCheck = 0
-		qc_loopConn = FWNoModules.TrackFrameConnection(game:GetService("RunService").Heartbeat:Connect(function(dt)
-			if not loops["quickcollect"] or qc_myGen ~= pickup_gen then return end
-
-			-- Throttle check to every 0.05 seconds to save CPU, while respecting the slider smoothly
-			qc_lastCheck = qc_lastCheck + dt
-			if qc_lastCheck < 0.05 then return end
-			qc_lastCheck = 0
-
-			pcall(function()
-				qc_char = qc_player.Character
-				qc_hrp = qc_char and qc_char:FindFirstChild("HumanoidRootPart")
-				if not qc_hrp then return end
-
-				qc_delay = QuickCollect.Values["Pickup Delay"] or 0
-				qc_range = 6
-				if loops["resource collector"] and ResourceCollector then
-					qc_range = ResourceCollector.Values["Pickup Range"] or 6
-				end
-
-				qc_count = 0
-				qc_now = tick()
-
-				for qc_item, qc_spawn in pairs(qc_spawnTimes) do
-					if qc_count >= 5 then break end
-
-					if qc_item and qc_item.Parent then
-						if qc_spawn and (qc_now - qc_spawn >= qc_delay) then
-							-- Get the primary part or position of the item drop
-							qc_itemPart = qc_item:IsA("Model") and (qc_item.PrimaryPart or qc_item:FindFirstChildWhichIsA("BasePart")) or qc_item
-
-							if qc_itemPart and qc_itemPart:IsA("BasePart") then
-								qc_dist = (qc_hrp.Position - qc_itemPart.Position).Magnitude
-								if qc_dist <= qc_range then
-									qc_lastAttempt = qc_item:GetAttribute("ClientPickupAttemptTime")
-									if qc_lastAttempt == nil or (qc_now - qc_lastAttempt > 0.1) then
-										qc_item:SetAttribute("ClientPickupAttemptTime", qc_now)
-
-										if qc_pickupRemote then
-											task.spawn(function()
-												pcall(function()
-													qc_pickupRemote:InvokeServer({ itemDrop = qc_item })
-													local pickupsound = FWNoModules.OwnInstance(Instance.new("Sound"))
-													pickupsound.SoundId = "rbxassetid://6768578304"
-													pickupsound.Volume = 1
-													pickupsound.Parent = workspace
-
-													pickupsound:Play()
-												end)
-											end)
-										end
-										qc_count = qc_count + 1
-									end
-								end
-							end
-						end
-					else
-						-- Clean up dead items from the tracking table
-						qc_spawnTimes[qc_item] = nil
-					end
-				end
-			end)
-		end))
-	else
-		-- Full Cleanup / Zero Memory Leak state
-		if qc_connAdded then qc_connAdded:Disconnect(); qc_connAdded = nil end
-		if qc_connRemoved then qc_connRemoved:Disconnect(); qc_connRemoved = nil end
-		if qc_loopConn then qc_loopConn:Disconnect(); qc_loopConn = nil end
-
-		for _, qc_item in ipairs(qc_cs:GetTagged("ItemDrop")) do
-			pcall(function() qc_item:SetAttribute("ClientPickupAttemptTime", nil) end)
-		end
-		table.clear(qc_spawnTimes)
-	end
+QuickCollect:CreateSlider("Pickup Delay",0,.3,0,nil,.05)
+do
+    local collection=game:GetService("CollectionService")
+    local net=NetRemotes
+    local pickupRemote=net and net:FindFirstChild("PickupItemDrop")
+    local nextRemote=0
+    local debris=game:GetService("Debris")
+    local worker=FWNoModules.CreatePickupWorker({
+        Options=function()return{resource=loops["resource collector"],quick=loops["quickcollect"],range=loops["resource collector"]and ResourceCollector.Values["Pickup Range"]or 6,delay=QuickCollect.Values["Pickup Delay"]or 0}end,
+        Position=function()local c=Player.Character;local root=c and c:FindFirstChild("HumanoidRootPart");return root and root.Position end,
+        Exists=function(item)return item.Parent~=nil end,Clock=os.clock,ServerTime=function()return workspace:GetServerTimeNow()end,
+        Near=function(item,position,range)
+            local part=item:IsA("BasePart")and item or item:IsA("Model")and(item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart"))
+            return part and(part.Position-position).Magnitude<=range
+        end,
+        Ready=function(item,now)local ready=item:GetAttribute("PickupReadyTime");return type(ready)=="number"and ready<now end,
+        List=function()return collection:GetTagged("ItemDrop")end,
+        Added=function(fn)return FWNoModules.Connect(collection:GetInstanceAddedSignal("ItemDrop"),fn)end,
+        Removed=function(fn)return FWNoModules.Connect(collection:GetInstanceRemovedSignal("ItemDrop"),fn)end,
+        Job=function(fn)return FWNoModules.KitHeartbeat(fn,.05,nil,false)end,
+        Disconnect=FWNoModules.ReleaseConnection,Spawn=task.defer,Cancel=task.cancel,
+        Purchase=function(item)
+            if not pickupRemote and os.clock()>=nextRemote then
+                nextRemote=os.clock()+1;pickupRemote=net and net:FindFirstChild("PickupItemDrop")
+            end
+            if not pickupRemote or not item.Parent then return false end
+            return pickupRemote:InvokeServer({itemDrop=item})
+        end,
+        Sound=function()
+            local sound=FWNoModules.OwnInstance(Instance.new("Sound"))
+            sound.SoundId="rbxassetid://6768578304";sound.Volume=1;sound.Parent=workspace
+            debris:AddItem(sound,3);sound:Play()
+        end,
+    })
+    ResourceCollector.Callbacks.OnToggle=function(state)
+        loops["resource collector"]=state
+        Player:SetAttribute("ResourcePickupRange",state and(ResourceCollector.Values["Pickup Range"]or 6)or nil)
+        FWNoModules.WithSessionOwner(worker.Sync)
+    end
+    QuickCollect.Callbacks.OnToggle=function(state)loops["quickcollect"]=state;FWNoModules.WithSessionOwner(worker.Sync)end
+    FWNoModules.OnCleanup(worker.Stop)
 end
 
 -- ============================================================
@@ -37361,7 +37347,7 @@ function FWNoModules.InstallFeaturePort()
     if FWNoModules.kaDamageConnection then FWNoModules.ReleaseConnection(FWNoModules.kaDamageConnection);FWNoModules.kaDamageConnection=nil end
     local originalAura=port.RegisterFeature({Name="Killaura",Category="Combat",Native=Killaura,Tooltip="Original supplied Killaura, including High hitreg phase locking and ZAP damage feedback."})
     FWNoModules.OriginalKillauraModule=originalAura
-    port.PrepareSettings({["Killaura"]={{["Method"]="CreateTargets",["Options"]={["Players"]=true,["NPCs"]=true,["Name"]="Targets"},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Swing range",["Min"]=1,["Max"]=28,["Default"]=28},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Attack range",["Min"]=1,["Max"]=18.1,["Default"]=18.1,["Tooltip"]="Maximum distance to attack a target, including targets above or below you\nMeasured where the server sees both of you, so a target running at you has less reach than one running away"},["Dynamic"]={}},{["Method"]="CreateButton",["Options"]={["Name"]="Sync to legit ranges",["Tooltip"]="Drops every range down to what the sword in your toolset actually reaches"},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Max angle",["Min"]=1,["Max"]=360,["Default"]=360},["Dynamic"]={}},{["Method"]="CreateTwoSlider",["Options"]={["Name"]="Air hit chance",["Min"]=0,["Max"]=100,["DefaultMin"]=100,["DefaultMax"]=100,["Tooltip"]="Chance to land a hit while the target is off the ground, rolled fresh between the two values on every swing"},["Dynamic"]={}},{["Method"]="CreateTwoSlider",["Options"]={["Name"]="Swing time",["Min"]=0.11,["Max"]=2,["DefaultMin"]=0.11,["DefaultMax"]=0.11,["Decimal"]=100,["Tooltip"]="Seconds between swing animations, rolled fresh between the two values on every swing"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="High hitreg",["Default"]=true,["Tooltip"]="Adapts sword timing to reduce ghost hits"},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Max targets",["Min"]=1,["Max"]=5,["Default"]=5},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Fast Hits",["Default"]=false,["Tooltip"]="Deals more damage quicker using projectiles"},["Dynamic"]={}},{["Method"]="CreateTextList",["Options"]={["Name"]="Projectiles",["Default"]={"arrow","snowball"},["Visible"]=false,["Tooltip"]="Projectiles to use for fasthits"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use sophia",["Visible"]=false,["Tooltip"]="Also shoots sophia's frost staff, swapping it out of mist mode on its own"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use whim",["Visible"]=false,["Tooltip"]="Also casts whim's magic book, follows whatever element you have cycled"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use nazar",["Visible"]=false,["Tooltip"]="Also shoots nazar's life bow, crossbow and headhunter"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use umeko",["Visible"]=false,["Tooltip"]="Also throws umeko's chakram, waiting for it to come back between throws"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use Lasso",["Visible"]=false,["Tooltip"]="Also throws lassy's lasso, waiting out its cooldown between throws"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Legit Switch",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Fire rate",["Min"]=0,["Max"]=2,["Decimal"]=100,["Visible"]=false,["Default"]=0.05},["Dynamic"]={}},{["Method"]="CreateTwoSlider",["Options"]={["Name"]="Continue swing",["Min"]=0,["Max"]=1000,["DefaultMin"]=0,["DefaultMax"]=0,["Tooltip"]="Keeps playing the swing animation for a random amount of ms after you stop targeting"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Require mouse down"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="AFK check",["Tooltip"]="Stops attacking once you have not touched your mouse or keyboard for 30 seconds"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Attackable check"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="No Swing"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="GUI check"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Show target"},["Dynamic"]={}},{["Method"]="CreateDropdown",["Options"]={["Name"]="Box Animation",["List"]={"Bounce"},["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Start Animation Speed",["Min"]=0,["Max"]=10,["Default"]=0.9,["Decimal"]=30,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="End Animation Speed",["Min"]=0,["Max"]=10,["Default"]=1.4,["Decimal"]=30,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateColorSlider",["Options"]={["Name"]="Target Color",["DefaultHue"]=0.6,["DefaultOpacity"]=0.5,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateColorSlider",["Options"]={["Name"]="Attack Color",["DefaultOpacity"]=0.5,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Target particles"},["Dynamic"]={}},{["Method"]="CreateTextBox",["Options"]={["Name"]="Texture",["Default"]="rbxassetid://14736249347",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateColorSlider",["Options"]={["Name"]="Color Begin",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateColorSlider",["Options"]={["Name"]="Color End",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Size",["Min"]=0,["Max"]=1,["Decimal"]=100,["Default"]=0.2,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Face target"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Custom Animation"},["Dynamic"]={}},{["Method"]="CreateDropdown",["Options"]={["Name"]="Animation Mode",["List"]={"Normal","Random"},["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Animation Speed",["Min"]=0,["Max"]=2,["Default"]=1,["Decimal"]=10,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="No Tween",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Limit to items",["Tooltip"]="Only attacks when the sword is held"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Swing only",["Tooltip"]="Only attacks while swinging manually"},["Dynamic"]={}}}})
+    port.PrepareSettings({["Killaura"]={{["Method"]="CreateTargets",["Options"]={["Players"]=true,["NPCs"]=true,["Name"]="Targets"},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Swing range",["Min"]=1,["Max"]=28,["Default"]=28,["Decimal"]=100,["Tooltip"]="Start configured swing animations within this distance. Swing range ignores angle and walls. Actual hits still use attack range, angle and wall check."},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Attack range",["Min"]=1,["Max"]=18.1,["Default"]=18.1,["Decimal"]=100,["Tooltip"]="Local target distance. The server still validates hit distance, and accepted reach may be lower."},["Dynamic"]={}},{["Method"]="CreateButton",["Options"]={["Name"]="Sync to legit ranges",["Tooltip"]="Drops every range down to what the sword in your toolset actually reaches"},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Max angle",["Min"]=1,["Max"]=360,["Default"]=360},["Dynamic"]={}},{["Method"]="CreateTwoSlider",["Options"]={["Name"]="Air hit chance",["Min"]=0,["Max"]=100,["DefaultMin"]=100,["DefaultMax"]=100,["Tooltip"]="Chance to land a hit while the target is off the ground, rolled fresh between the two values on every swing"},["Dynamic"]={}},{["Method"]="CreateTwoSlider",["Options"]={["Name"]="Swing time",["Min"]=0.11,["Max"]=2,["DefaultMin"]=0.11,["DefaultMax"]=0.11,["Decimal"]=100,["Tooltip"]="Seconds between swing animations, rolled fresh between the two values on every swing"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="High hitreg",["Default"]=true,["Tooltip"]="Adapts sword timing to reduce ghost hits"},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Max targets",["Min"]=1,["Max"]=5,["Default"]=5},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Fast Hits",["Default"]=false,["Tooltip"]="Deals more damage quicker using projectiles"},["Dynamic"]={}},{["Method"]="CreateTextList",["Options"]={["Name"]="Projectiles",["Default"]={"arrow","snowball"},["Visible"]=false,["Tooltip"]="Projectiles to use for fasthits"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use sophia",["Visible"]=false,["Tooltip"]="Also shoots sophia's frost staff, swapping it out of mist mode on its own"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use whim",["Visible"]=false,["Tooltip"]="Also casts whim's magic book, follows whatever element you have cycled"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use nazar",["Visible"]=false,["Tooltip"]="Also shoots nazar's life bow, crossbow and headhunter"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use umeko",["Visible"]=false,["Tooltip"]="Also throws umeko's chakram, waiting for it to come back between throws"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Use Lasso",["Visible"]=false,["Tooltip"]="Also throws lassy's lasso, waiting out its cooldown between throws"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Legit Switch",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Fire rate",["Min"]=0,["Max"]=2,["Decimal"]=100,["Visible"]=false,["Default"]=0.05},["Dynamic"]={}},{["Method"]="CreateTwoSlider",["Options"]={["Name"]="Continue swing",["Min"]=0,["Max"]=1000,["DefaultMin"]=0,["DefaultMax"]=0,["Tooltip"]="Keeps playing the swing animation for a random amount of ms after you stop targeting"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Require mouse down"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="AFK check",["Tooltip"]="Stops attacking once you have not touched your mouse or keyboard for 30 seconds"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Attackable check"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="No Swing"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="GUI check"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Show target"},["Dynamic"]={}},{["Method"]="CreateDropdown",["Options"]={["Name"]="Box Animation",["List"]={"Bounce"},["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Start Animation Speed",["Min"]=0,["Max"]=10,["Default"]=0.9,["Decimal"]=30,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="End Animation Speed",["Min"]=0,["Max"]=10,["Default"]=1.4,["Decimal"]=30,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateColorSlider",["Options"]={["Name"]="Target Color",["DefaultHue"]=0.6,["DefaultOpacity"]=0.5,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateColorSlider",["Options"]={["Name"]="Attack Color",["DefaultOpacity"]=0.5,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Target particles"},["Dynamic"]={}},{["Method"]="CreateTextBox",["Options"]={["Name"]="Texture",["Default"]="rbxassetid://14736249347",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateColorSlider",["Options"]={["Name"]="Color Begin",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateColorSlider",["Options"]={["Name"]="Color End",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Size",["Min"]=0,["Max"]=1,["Decimal"]=100,["Default"]=0.2,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Face target"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Custom Animation"},["Dynamic"]={}},{["Method"]="CreateDropdown",["Options"]={["Name"]="Animation Mode",["List"]={"Normal","Random"},["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateSlider",["Options"]={["Name"]="Animation Speed",["Min"]=0,["Max"]=2,["Default"]=1,["Decimal"]=10,["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="No Tween",["Visible"]=false},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Limit to items",["Tooltip"]="Only attacks when the sword is held"},["Dynamic"]={}},{["Method"]="CreateToggle",["Options"]={["Name"]="Swing only",["Tooltip"]="Only attacks while swinging manually"},["Dynamic"]={}}}})
     port.RegisterFeature({Name="AntiDeath",Category="Blatant",Tooltip="Uses selected mode when on a threshold"})
     port.RegisterFeature({Name="AntiVoidFlag",Category="Blatant",Tooltip="Controls AntiVoidFlag."})
     port.RegisterFeature({Name="CannonSpeed",Category="Blatant",Tooltip="Makes you go faster with cannon."})
@@ -49149,8 +49135,89 @@ Run(function()
 	    return Claim - Direction * math.min(Delta.Magnitude, Reach - ClaimMargin), Direction
 	end
 	
+    -- Always use the current physical character, even when Attackable check is off.
+    local function GetLiveAuraCharacter()
+        local character=LocalPlayer.Character
+        if not character or not character.Parent then return nil end
+        local humanoid=character:FindFirstChildOfClass("Humanoid")
+        if not humanoid or humanoid.Health<=0 or humanoid:GetState()==Enum.HumanoidStateType.Dead then return nil end
+        local root=character.PrimaryPart or humanoid.RootPart or character:FindFirstChild("HumanoidRootPart")
+        if not root or root.Parent~=character then return nil end
+        return character,root
+    end
+
+    local LastConeAngle,ConeCosine
+    local function WithinAuraAngle(root,delta)
+        -- Max angle is the full horizontal cone: 90 means 45 degrees each side.
+        local angle=tonumber(AngleSlider.Value)or 360
+        if angle~=angle then angle=360 end
+        angle=math.clamp(angle,0,360)
+        if angle>=360 then return true end
+        local distanceSquared=delta.X*delta.X+delta.Z*delta.Z
+        if distanceSquared<=1e-8 then return true end
+        local facing=root.CFrame.LookVector
+        local x,z=facing.X,facing.Z
+        local facingSquared=x*x+z*z
+        if facingSquared<=1e-8 then
+            local right=root.CFrame.RightVector
+            x,z=right.Z,-right.X
+            facingSquared=x*x+z*z
+            if facingSquared<=1e-8 then return false end
+        end
+        if LastConeAngle~=angle then LastConeAngle=angle;ConeCosine=math.cos(math.rad(angle)*0.5)end
+        local normalizedDot=(x*delta.X+z*delta.Z)/math.sqrt(facingSquared*distanceSquared)
+        return normalizedDot>=ConeCosine-1e-7
+    end
+
+    local function ClassifyAuraTarget(root,ent,rangeLimit,wallParams,allowAttack)
+        local delta=ent.RootPart.Position-root.Position
+        -- Swing range is purely visual. Angle and walls only restrict damage.
+        local swingable=delta.Magnitude<=SwingRange.Value
+        local hittable=false
+        local actualRoot=ent.Character.PrimaryPart
+        if allowAttack and actualRoot and WithinAuraAngle(root,delta)then
+            local _,distance=GetTargetState(actualRoot.Position,ent.RootPart.AssemblyLinearVelocity)
+            hittable=distance<=rangeLimit and(not Targets.Walls.Enabled or not Entity.Wallcheck(root.Position,ent.RootPart.Position,wallParams))
+        end
+        return delta,swingable,hittable
+    end
+
+    local LiveHandTool,LiveHandRecord
+    local function ResolveAuraHand()
+        local character=GetLiveAuraCharacter()
+        if not character then return nil end
+        local observed=store.inventory
+        if bedwars.Store and type(bedwars.Store.getState)=='function'then
+            local state=bedwars.Store:getState()
+            observed=state and state.Inventory and state.Inventory.observedInventory or observed
+        end
+        local item,tool
+        local physical=character:FindFirstChildWhichIsA('Tool')
+        if physical then tool=physical
+        elseif observed and type(observed.hotbarSlot)=='number'and type(observed.hotbar)=='table'then
+            local slot=observed.hotbar[observed.hotbarSlot+1]
+            item=slot and slot.item
+            if not item then return nil end
+            tool=item.tool
+        else
+            local holder=character:FindFirstChild('HandInvItem')
+            if holder then tool=holder.Value
+            else item=observed and observed.inventory and observed.inventory.hand or store.hand;tool=item and item.tool end
+        end
+        if not tool or tool.Parent==nil then return nil end
+        local meta=bedwars.ItemMeta[tool.Name]
+        if not meta or not meta.sword then return nil end
+        if item and item.tool==tool then return item end
+        if LiveHandTool~=tool then
+            LiveHandTool=tool;LiveHandRecord={tool=tool,itemType=tool.Name,amount=1,toolType='sword'}
+        end
+        return LiveHandRecord
+    end
+
 	local function GetRangeLimit(Reach: number): number
-	    return math.min(AttackRange.Value, Reach + ServerReach - RangeMargin)
+	    local value=tonumber(AttackRange.Value)or Reach
+        if not value or value~=value or math.abs(value)==math.huge then return Reach end
+        return math.clamp(value,1,18.1)
 	end
 	
 	task.spawn(function()
@@ -49258,6 +49325,7 @@ Run(function()
 	        if Callback then
 	            local PreviousSwing = bedwars.SwordController.playSwordEffect
 	            local Current = {}
+                local SwingActive=false
 	            local Hook
 	            Session = Current
 	            GhostDelay, GhostHold, GhostStep, GhostCount, GhostWindow = 0, 0, 0, 0, 0
@@ -49439,7 +49507,7 @@ Run(function()
 	                                return bedwars.ViewmodelController:isVisible()
 	                            end,
 	                            playAnimation = function(...)
-	                                if LegitAura.Enabled or not store.attacking or not (ArmWrist and ArmWrist.Parent) then
+	                                if LegitAura.Enabled or not SwingActive or not (ArmWrist and ArmWrist.Parent) then
 	                                    bedwars.ViewmodelController:playAnimation(select(2, ...))
 	                                end
 	                            end
@@ -49465,7 +49533,7 @@ Run(function()
 	                            ArmWrist, ArmC0 = Wrist, Wrist.C0
 	                            Started = false
 	                        end
-	                        if store.attacking then
+	                        if SwingActive and GetLiveAuraCharacter() then
 	                            local First: boolean = not Started
 	                            Started = true
 	
@@ -49480,7 +49548,7 @@ Run(function()
 	                                AnimTween:Play()
 	                                AnimTween.Completed:Wait()
 	                                First = false
-	                                if (not Killaura.Enabled) or (not store.attacking) or Session ~= Current or not ArmWrist.Parent then
+	                                if (not Killaura.Enabled) or (not SwingActive) or not GetLiveAuraCharacter() or Session ~= Current or not ArmWrist.Parent then
 	                                    break
 	                                end
 	                            end
@@ -49511,6 +49579,7 @@ Run(function()
 	            end))
 	
 	            local Entities, ScanClock = {}, 0
+            local LastAuraTool
 	            local function Rescan()
 	                ScanClock = 0
 	            end
@@ -49542,6 +49611,7 @@ Run(function()
                         LastRequestedHits=RequestedHits
                     end
 	                    local Sword, SwordMeta = nil, nil
+                        local HasSwingTarget=false
 	                    table.clear(Attacked)
 	                    FrameCount += 1
 	                    if (tick() - FrameWindow) >= 0.25 then
@@ -49549,7 +49619,8 @@ Run(function()
 	                        FrameCount, FrameWindow = 0, tick()
 	                    end
 	
-	                    local Blocked: boolean = Mouse.Enabled and not UserInputService:IsMouseButtonPressed(0)
+	                    local CombatCharacter,CombatRoot=GetLiveAuraCharacter()
+	                    local Blocked: boolean = not CombatRoot or Mouse.Enabled and not UserInputService:IsMouseButtonPressed(0)
 	                    if not Blocked and AFKCheck.Enabled and isAfk() then
 	                        Blocked = true
 	                    end
@@ -49557,17 +49628,16 @@ Run(function()
 	                        Blocked = true
 	                    end
 	                    if not Blocked and Attackable.Enabled then
-	                        Blocked = not Entity.isAlive
-	                            or (LocalPlayer.Character:GetAttribute("StunnedUntilTime") or 0) > workspace:GetServerTimeNow()
+	                        Blocked = (CombatCharacter:GetAttribute("StunnedUntilTime") or 0) > workspace:GetServerTimeNow()
 	                            or LocalPlayer.Character:FindFirstChild("elk") ~= nil
 	                            or bedwars.StatusEffectUtil:isActive(LocalPlayer.Character, "frozen")
 	                    end
 	
 	                    if not Blocked then
-	                        Sword = Limit.Enabled and store.hand or store.tools.sword
+	                        Sword = Limit.Enabled and ResolveAuraHand()or not Limit.Enabled and store.tools.sword or nil
 	                        if not Sword or not Sword.tool then
 	                            Sword = nil
-	                        elseif Limit.Enabled and (store.hand.toolType ~= "sword" or bedwars.DaoController.chargingMaid) then
+	                        elseif Limit.Enabled and (not bedwars.ItemMeta[Sword.tool.Name]or not bedwars.ItemMeta[Sword.tool.Name].sword or bedwars.DaoController.chargingMaid) then
 	                            Sword = nil
 	                        elseif LegitAura.Enabled and (tick() - bedwars.SwordController.lastSwing) > 0.2 then
 	                            Sword = nil
@@ -49576,16 +49646,20 @@ Run(function()
 	                        end
 	                    end
 	
+                    local selectedTool=Sword and Sword.tool
+                    if selectedTool~=LastAuraTool then
+                        ScanClock=0;Entities={};LastAuraTool=selectedTool
+                    end
 	                    store.attacking = false
 	                    store.KillauraTarget = nil
 	                    if Sword then
-	                        local Root: BasePart = LocalPlayer.Character and LocalPlayer.Character.PrimaryPart or Entity.character.RootPart
+	                        local Root: BasePart = CombatRoot
 	                        TrackTrail((store.rootpart or Root).Position, os.clock())
-	                        if not Entity.isAlive or (os.clock() - ScanClock) >= ScanInterval then
+	                        if (os.clock() - ScanClock) >= ScanInterval then
 	                            Entities = Entity.AllPosition({
 	                                Origin = Root.Position,
-	                                Range = SwingRange.Value,
-	                                Wallcheck = Targets.Walls.Enabled or nil,
+	                                Range = math.max(SwingRange.Value,AttackRange.Value),
+	                                Wallcheck = nil,
 	                                Part = "RootPart",
 	                                Players = Targets.Players.Enabled,
 	                                NPCs = Targets.NPCs.Enabled,
@@ -49603,7 +49677,6 @@ Run(function()
 	                            local SelfPosition: Vector3 = Root.Position
 	                            local SendPosition: Vector3 = store.rootpart and store.rootpart.Position or SelfPosition
 	                            UpdateSelfReference(os.clock(), SendPosition)
-	                            local LocalFacing: Vector3 = Root.CFrame.LookVector * FlatScale
 	                            local DisplayName: string = SwordMeta and SwordMeta.displayName or ""
 	                            local FuryMultiplier: number = bedwars.StatusEffectUtil:isActive(LocalPlayer.Character, "fury_potion") and FuryScale or 1
 	                            local SwordSpeed: number = FixedSpeeds[Sword.tool.Name] or SwordMeta and SwordMeta.sword and SwordMeta.sword.attackSpeed or 0.3
@@ -49636,20 +49709,17 @@ Run(function()
 	                            local RangeLimit: number = GetRangeLimit(Reach)
 	
 	                            table.clear(SwingOnly)
+                                local WallParams=Targets.Walls.Enabled and Entity.buildIgnore()or nil
 	                            for _, v: any in Entities do
 	                                if not IsCombatTarget(v) then
 	                                    continue
 	                                end
 	
-	                                local Delta: Vector3 = (v.RootPart.Position - SelfPosition)
-	                                local Flat: Vector3 = Delta * FlatScale
-	                                if Flat.Magnitude > 0.001 and math.acos(math.clamp(LocalFacing:Dot(Flat.Unit), -1, 1)) > (math.rad(AngleSlider.Value) / 2) then
-	                                    continue
-	                                end
-	
-	                                local ActualRoot: BasePart? = v.Character.PrimaryPart
-	                                local _, ServerDistance = GetTargetState(ActualRoot and ActualRoot.Position or v.RootPart.Position, v.RootPart.AssemblyLinearVelocity)
-	                                local Hittable: boolean = ActualRoot ~= nil and ServerDistance <= RangeLimit
+                                    local Delta,Swingable,Hittable=ClassifyAuraTarget(Root,v,RangeLimit,WallParams,#Attacked<MaxTargets.Value)
+                                    HasSwingTarget=HasSwingTarget or Swingable
+                                    if not Hittable and(not Swingable or #SwingOnly>=MaxTargets.Value)then
+                                        continue
+                                    end
 	                                local Count: number = #Attacked + #SwingOnly + 1
 	                                local Target = AttackedPool[Count]
 	                                if not Target then
@@ -49659,9 +49729,10 @@ Run(function()
 	                                Target.Entity = v
 	                                Target.Delta = Delta
 	                                Target.Hittable = Hittable
+                                    Target.Swingable=Swingable
 	                                Target.Check = Hittable and BoxAttackColor or BoxSwingColor
 	                                table.insert(Hittable and Attacked or SwingOnly, Target)
-	                                if #Attacked >= MaxTargets.Value then
+	                                if #Attacked >= MaxTargets.Value and HasSwingTarget then
 	                                    break
 	                                end
 	                            end
@@ -49673,16 +49744,22 @@ Run(function()
 	                                table.insert(Attacked, Target)
 	                            end
 	
+                                SwingActive=HasSwingTarget and not Swing.Enabled and not LegitAura.Enabled
 	                            for _, Target: any in Attacked do
+                                    local liveCharacter,liveRoot=GetLiveAuraCharacter()
+                                    if liveCharacter~=CombatCharacter or liveRoot~=Root then
+                                        table.clear(Attacked);store.attacking=false;store.KillauraTarget=nil;SwingActive=false;HasSwingTarget=false
+                                        break
+                                    end
 	                                local v: any = Target.Entity
 	                                local Delta: Vector3 = Target.Delta
 	                                TargetInfo.Targets[v] = tick() + 1
 	
 	                                local Swung: boolean = false
+                                    if Target.Hittable and not store.KillauraTarget then store.KillauraTarget=v end
 	                                if not store.attacking then
 	                                    store.attacking = true
-	                                    store.KillauraTarget = v
-	                                    if not Swing.Enabled and AnimDelay < tick() and not LegitAura.Enabled then
+	                                    if SwingActive and not Swing.Enabled and AnimDelay < tick() and not LegitAura.Enabled then
 	                                        local SwingDelay: number = math.max(SwingTime:GetRandomValue(), 0.11)
 	                                        AnimDelay = tick() + SwingDelay
 	                                        Swung = true
@@ -49705,7 +49782,7 @@ Run(function()
 	                                end
 	
 	                                if not Target.Hittable then
-	                                    if Swung then
+	                                    if Swung and GetLiveAuraCharacter()==CombatCharacter then
 	                                        SwordSwingMiss:Fire(nil, {
 	                                            weapon = Sword.tool,
 	                                            chargeRatio = 0
@@ -49778,8 +49855,8 @@ Run(function()
 	                                    repeat until os.clock() >= Finish
 	                                end
 	                                if tick() >= Deadline then
-	                                    local CurrentRoot: BasePart? = LocalPlayer.Character and LocalPlayer.Character.PrimaryPart
-	                                    if not Entity.isAlive or CurrentRoot ~= Root or not IsCombatTarget(v) then
+	                                    local CurrentCharacter,CurrentRoot=GetLiveAuraCharacter()
+	                                    if CurrentCharacter~=CombatCharacter or CurrentRoot ~= Root or not IsCombatTarget(v) then
 	                                        continue
 	                                    end
 	                                    local ActualRoot: BasePart? = v.Character.PrimaryPart
@@ -49790,8 +49867,7 @@ Run(function()
 	                                    UpdateSelfReference(os.clock(), SendPosition)
 	                                    Delta = v.RootPart.Position - CurrentRoot.Position
 	                                    local TargetPosition, ServerDistance = GetTargetState(ActualRoot.Position, v.RootPart.AssemblyLinearVelocity)
-	                                    local Flat: Vector3 = Delta * FlatScale
-	                                    if ServerDistance > RangeLimit or Flat.Magnitude > 0.001 and math.acos(math.clamp((CurrentRoot.CFrame.LookVector * FlatScale):Dot(Flat.Unit), -1, 1)) > (math.rad(AngleSlider.Value) / 2) then
+	                                    if ServerDistance > RangeLimit or not WithinAuraAngle(CurrentRoot,Delta) or Targets.Walls.Enabled and Entity.Wallcheck(CurrentRoot.Position,v.RootPart.Position,WallParams) then
 	                                        continue
 	                                    end
 	                                    local Airborne: boolean = (v.Humanoid and v.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(v.RootPart.AssemblyLinearVelocity.Y) > 0.01
@@ -49897,7 +49973,7 @@ Run(function()
 	                                                        ArcCheck.FilterDescendantsInstances = IgnoreList
 	                                                        Clear = Prediction.IsTrajectoryClear(ShootPosition, AimPosition - ShootPosition, Gravity, TravelTime, ArcCheck)
 	                                                    end
-	                                                    if AimPosition and Clear then
+	                                                    if AimPosition and Clear and GetLiveAuraCharacter()==CombatCharacter then
 	                                                        local ShotDirection, ShotId = CFrame.lookAt(ShootPosition, AimPosition).LookVector, bedwars.IdUtil.generateId(8)
 	
 	                                                        FastHitPending = true
@@ -49906,6 +49982,7 @@ Run(function()
 	                                                        FireRates[Item.itemType] = tick() + (ItemMeta.fireDelaySec or 0.1)
 	                                                        LastShot = tick() + FireRate.Value
 	                                                        task.spawn(function()
+                                                                if not Killaura.Enabled or Session~=Current or GetLiveAuraCharacter()~=CombatCharacter then FastHitPending=false;return end
 	                                                            local Response = ProjectileRemote:Fire("CallServer",
 	                                                                Item.tool,
 	                                                                Ammo,
@@ -49923,11 +50000,11 @@ Run(function()
 	                                                            end
 	                                                        end)
 	                                                    end
-	                                                    if OldTool then
+	                                                    if OldTool and GetLiveAuraCharacter()==CombatCharacter then
 	                                                        switchItem(OldTool)
 	                                                    end
 	                                                    task.spawn(function()
-	                                                        if Legit.Enabled then
+	                                                        if Killaura.Enabled and Session==Current and GetLiveAuraCharacter()==CombatCharacter and Legit.Enabled then
 	                                                            hotbarSwitch(OldHotbar)
 	                                                        end
 	                                                    end)
@@ -49945,6 +50022,7 @@ Run(function()
 	                        end
 	                    else
 	                        ScanClock = 0
+                            table.clear(Entities);table.clear(SwingOnly)
 	                    end
 	
 	                    do
@@ -49973,7 +50051,13 @@ Run(function()
 	                        end
 	                    end
 	
-	                    if #Attacked > 0 then
+                        local visualCharacter,visualRoot=GetLiveAuraCharacter()
+                        if not visualCharacter or visualCharacter~=CombatCharacter or visualRoot~=CombatRoot then
+                            table.clear(Attacked);table.clear(Entities);table.clear(SwingOnly)
+                            store.attacking=false;store.KillauraTarget=nil;ContinueUntil=0;Sword=nil;HasSwingTarget=false
+                        end
+                        SwingActive=HasSwingTarget and Sword~=nil and not Swing.Enabled and not LegitAura.Enabled
+	                    if HasSwingTarget then
 	                        ContinueUntil = tick() + (ContinueSwing:GetRandomValue() / 1000)
 	                    elseif Sword and SwordMeta and tick() < ContinueUntil and AnimDelay < tick() and not Swing.Enabled and not LegitAura.Enabled then
 	                        local SwingDelay: number = math.max(SwingTime:GetRandomValue(), 0.11)
@@ -49995,7 +50079,7 @@ Run(function()
 	
 	                    UpdateVisuals(Attacked, BoxData)
 	
-	                    if Face.Enabled and Attacked[1] then
+	                    if Face.Enabled and Attacked[1] and Attacked[1].Hittable then
 	                        local Facing: BasePart = LocalPlayer.Character and LocalPlayer.Character.PrimaryPart or Entity.character.RootPart
 	                        local FlatPosition: Vector3 = Attacked[1].Entity.RootPart.Position * FlatScale
 	                        Facing.CFrame = CFrame.lookAt(Facing.Position, Vector3.new(FlatPosition.X, Facing.Position.Y + 0.001, FlatPosition.Z))
@@ -50072,19 +50156,22 @@ Run(function()
 	    Min = 1,
 	    Max = 28,
 	    Default = 28,
+	    Decimal = 100,
 	    Suffix = function(Val: number)
 	        return Val == 1 and "stud" or "studs"
-	    end
+	    end,
+        Tooltip = "Start configured swing animations within this distance. Swing range ignores angle and walls. Actual hits still use attack range, angle and wall check."
 	})
 	AttackRange = Killaura:CreateSlider({
 	    Name = "Attack range",
 	    Min = 1,
 	    Max = 18.1,
 	    Default = 18.1,
+	    Decimal = 100,
 	    Suffix = function(Val: number)
 	        return Val == 1 and "stud" or "studs"
 	    end,
-	    Tooltip = "Maximum distance to attack a target, including targets above or below you\nMeasured where the server sees both of you, so a target running at you has less reach than one running away"
+	    Tooltip = "Local target distance. The server still validates hit distance, and accepted reach may be lower."
 	})
 	Killaura:CreateButton({
 	    Name = "Sync to legit ranges",
@@ -66986,6 +67073,13 @@ function FWNoModules.InstallStartupWebhook()
     FWNoModules.Runtime.startupWebhookSent=FWNoModules.Runtime.startupWebhookSent or{}
     local sent=FWNoModules.Runtime.startupWebhookSent
     local function clean(value)return tostring(value):gsub("[`*_~|]","")end
+    local function contextAttribute(name)
+        local value=workspace:GetAttribute(name)
+        if value==nil then return 'Unavailable' end
+        local text=tostring(value)
+        if #text>1000 then local boundary=utf8.offset(text,0,1000)or 1000;text=text:sub(1,boundary-1)end
+        return text~=''and text or 'Unavailable'
+    end
     local reporter=FWNoModules.CreateStartupWebhook({
         Runtime=FWNoModules.Runtime,Sent=sent,Request=requestFunction,
         SessionKey=function()return localPlayer.UserId.."|"..game.PlaceId.."|"..(game.JobId~=""and game.JobId or"studio")end,
@@ -67002,6 +67096,8 @@ function FWNoModules.InstallStartupWebhook()
                     {name="Feature",value=clean(entry.CategoryName.."/"..entry.Name)},
                     {name="Action",value=enabled and "Enabled"or "Disabled",inline=true},
                     {name="Server",value="PlaceId: "..game.PlaceId.."\nJobId: "..(game.JobId~=""and game.JobId or "Studio")},
+                    {name="MapName",value=contextAttribute("MapName"),inline=true},
+                    {name="QueueType",value=contextAttribute("QueueType"),inline=true},
                 },
                 timestamp=DateTime.now():ToIsoDate(),footer={text="Featherware"},
             }}}
@@ -67023,6 +67119,8 @@ function FWNoModules.InstallStartupWebhook()
             local fields={
                 {name="Roblox account",value=clean(localPlayer.DisplayName).." (@"..clean(localPlayer.Name)..")\nUserId: "..localPlayer.UserId},
                 {name="Server",value="PlaceId: "..game.PlaceId.."\nJobId: "..(game.JobId~=""and game.JobId or"Studio")},
+                {name="MapName",value=contextAttribute("MapName"),inline=true},
+                {name="QueueType",value=contextAttribute("QueueType"),inline=true},
                 {name="Enabled features at startup ("..#features..")",value=featureText},
                 {name="Report",value="Startup snapshot. Feature states are client-reported."}
             }
@@ -67036,6 +67134,7 @@ function FWNoModules.InstallStartupWebhook()
     for _,entry in ipairs(FW.MenuAddons.Modules)do reporter.Baseline(entry)end
     reporter.Send(FW_STARTUP_WEBHOOK.URL)
 end
+
 
 
 FWNoModules.BuildProfilesUI()
@@ -67068,6 +67167,330 @@ do
     profiles.Finish()
     profiles.WatchAvailability()
 end
+
+-- Documented UI commands. No arbitrary code, persistent lock or external relay.
+function FWNoModules.CreateOwnerCommands(deps)
+    local api={OwnerId=nil,Active=true}
+    local lastBlack,lastAnnounce,lastRequest=-math.huge,-math.huge,-math.huge
+    local seen={}
+    local seenOrder={}
+    local cleanups={}
+    local function trim(text)return text:match('^%s*(.-)%s*$')end
+    function api.Parse(text)
+        if type(text)~='string'or #text>1200 then return nil end
+        text=trim(text)
+        if text:sub(1,5)=='[FW] 'then text=trim(text:sub(6))end
+        local name,rest=text:match('^(/[%w_]+)%s+(.+)$')
+        if not name then return nil end
+        name=name:lower()
+        if name~='/black_screen'and name~='/announce'and name~='/request_uninject'and name~='/uninject'then return nil end
+        local target,body
+        if rest:sub(1,1)=='"'then target,body=rest:match('^"([^"\r\n]+)"%s*(.*)$')
+        else target,body=rest:match('^(%S+)%s*(.*)$')end
+        if not target then return nil end
+        target=target:gsub('^@','')
+        if not target:match('^[%w_]+$')then return nil end
+        body=trim(body or'')
+        local duration=3
+        if name=='/black_screen'then
+            if body~=''then
+                if not body:match('^%d+$')then return nil end
+                duration=tonumber(body)
+            end
+        elseif name=='/announce'then
+            if body:sub(1,6)=='[time:'then
+                local seconds,message=body:match('^%[time:(%d+)%]%s+(.+)$')
+                if not seconds then return nil end
+                duration=tonumber(seconds);body=message
+            end
+        elseif body~=''then return nil end
+        if not duration or duration<1 or duration>10 or duration%1~=0 then return nil end
+        if name=='/announce'and(body==''or body:find('[%z\1-\8\11\12\14-\31]'))then return nil end
+        if name=='/announce'then
+            local ok,length=pcall(utf8.len,body)
+            if not ok or not length or length>300 then return nil end
+        end
+        return{kind=name:sub(2),target=target,text=body,duration=duration}
+    end
+    function api.Receive(senderId,text,messageId)
+        if not api.Active or not deps.Enabled()or type(api.OwnerId)~='number'or senderId~=api.OwnerId then return false end
+        local command=api.Parse(text)
+        if not command then return false end
+        local own=deps.Player()
+        local targeted=command.target:lower()==own.Name:lower()or command.target==tostring(own.UserId)or(command.target:lower()=='me'and own.UserId==api.OwnerId)
+        if not targeted then return false end
+        if messageId and messageId~=''then
+            if seen[messageId]then return false end
+            seen[messageId]=true;seenOrder[#seenOrder+1]=messageId
+            if #seenOrder>64 then seen[table.remove(seenOrder,1)]=nil end
+        end
+        if command.kind=='uninject'then
+            if not deps.AllowClose or not deps.AllowClose()or not deps.Uninject then return false end
+            return deps.Uninject()~=false
+        end
+        local now=deps.Clock()
+        if command.kind=='black_screen'then
+            if now-lastBlack<(api.NextBlackGap or 10)then return false end
+            api.NextBlackGap=math.max(10,command.duration+5)
+            lastBlack=now
+        elseif command.kind=='request_uninject'then
+            if now-lastRequest<30 then return false end
+            lastRequest=now
+        else
+            if now-lastAnnounce<4 then return false end
+            lastAnnounce=now
+        end
+        local key=command.kind
+        if cleanups[key]then cleanups[key]();cleanups[key]=nil end
+        local close=deps.Show(command)
+        if type(close)=='function'then cleanups[key]=close end
+        return true
+    end
+    function api.CloseEffects()
+        for kind,close in pairs(cleanups)do cleanups[kind]=nil;pcall(close)end
+    end
+    function api.Stop()
+        if not api.Active then return end
+        api.Active=false;api.CloseEffects();table.clear(seen);table.clear(seenOrder)
+    end
+    return api
+end
+
+function FWNoModules.InstallOwnerCommands()
+    local player=game:GetService('Players').LocalPlayer
+    local players=game:GetService('Players')
+    local chat=game:GetService('TextChatService')
+    local ownerName='FallenTheGoat67'
+    local runtime=FWNoModules.Runtime
+    local controller
+    local connections={}
+    local commandObjects={}
+    local alive=true
+    local sending=false
+    local function enabled()return alive and runtime.active and FW.SettingsOverlay.Values['Owner Screen Messages']~=false end
+    local function release(connection)if connection then FWNoModules.ReleaseConnection(connection)end end
+    local function show(command)
+        local gui=FWNoModules.OwnInstance(Instance.new('ScreenGui'))
+        gui.Name='Featherware_Owner_'..command.kind
+        gui.ResetOnSpawn=false;gui.IgnoreGuiInset=true;gui.DisplayOrder=2147483645
+        gui.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
+        pcall(function()gui.ScreenInsets=Enum.ScreenInsets.None;gui.ClipToDeviceSafeArea=false end)
+        local closed=false
+        local blackCover,blackWarning
+        local timer,keyConnection,clickConnection,confirmConnection
+        local function close()
+            if closed then return end
+            closed=true
+            release(keyConnection);release(clickConnection);release(confirmConnection)
+            if timer and timer~=coroutine.running()then pcall(task.cancel,timer)end
+            timer=nil
+            gui:Destroy()
+        end
+        if command.kind=='black_screen'then
+            local cover=FWNoModules.OwnInstance(Instance.new('TextButton'))
+            cover.Name='ThreeSecondBlackScreen';cover.Size=UDim2.fromScale(1,1)
+            cover.Position=UDim2.fromScale(0,0);cover.BackgroundColor3=Color3.new(0,0,0)
+            cover.BackgroundTransparency=0;cover.BorderSizePixel=0;cover.Text=''
+            cover.AutoButtonColor=false;cover.Modal=true;cover.Active=true;cover.Parent=gui
+            clickConnection=FWNoModules.Connect(cover.Activated,close)
+            blackCover=cover;cover.Visible=false
+            local warning=FWNoModules.OwnInstance(Instance.new('Frame'))
+            warning.Name='BlackScreenNotice';warning.AnchorPoint=Vector2.new(1,1)
+            warning.Position=UDim2.new(1,-18,1,-18);warning.Size=UDim2.new(.78,0,0,58)
+            warning.BackgroundColor3=Color3.fromRGB(10,10,12);warning.BorderSizePixel=0;warning.Parent=gui
+            local limit=FWNoModules.OwnInstance(Instance.new('UISizeConstraint'));limit.MaxSize=Vector2.new(320,72);limit.Parent=warning
+            local title=FWNoModules.OwnInstance(Instance.new('TextLabel'))
+            title.Name='BlackScreenNoticeTitle';title.Text='Black screen for '..tostring(command.duration or 3)..'s';title.Font=Enum.Font.GothamBold;title.TextSize=16
+            title.Size=UDim2.new(1,-28,1,-16);title.Position=UDim2.fromOffset(14,8);title.BackgroundTransparency=1
+            title.TextColor3=Color3.new(1,1,1);title.TextXAlignment=Enum.TextXAlignment.Left;title.Parent=warning
+            blackWarning=warning
+        elseif command.kind=='request_uninject'then
+            local card=FWNoModules.OwnInstance(Instance.new('Frame'))
+            card.Name='UninjectRequest';card.AnchorPoint=Vector2.new(.5,.5);card.Position=UDim2.fromScale(.5,.5)
+            card.Size=UDim2.new(.86,0,0,180);card.BackgroundColor3=Color3.fromRGB(10,10,12);card.BorderSizePixel=0;card.Parent=gui
+            local constraint=FWNoModules.OwnInstance(Instance.new('UISizeConstraint'));constraint.MaxSize=Vector2.new(460,200);constraint.Parent=card
+            local round=FWNoModules.OwnInstance(Instance.new('UICorner'));round.CornerRadius=UDim.new(0,8);round.Parent=card
+            local label=FWNoModules.OwnInstance(Instance.new('TextLabel'))
+            label.Position=UDim2.fromOffset(16,14);label.Size=UDim2.new(1,-32,0,90);label.BackgroundTransparency=1
+            label.Text=ownerName..' requests closing Featherware.\nClose your panel?'
+            label.TextColor3=Color3.new(1,1,1);label.Font=Enum.Font.GothamMedium;label.TextSize=18;label.TextWrapped=true;label.Parent=card
+            local function button(name,text,scale)
+                local object=FWNoModules.OwnInstance(Instance.new('TextButton'))
+                object.Name=name;object.Text=text;object.Size=UDim2.new(.44,0,0,42);object.Position=UDim2.new(scale,0,0,118)
+                object.BackgroundColor3=Color3.fromRGB(28,28,34);object.TextColor3=Color3.new(1,1,1)
+                object.Font=Enum.Font.GothamBold;object.TextSize=15;object.BorderSizePixel=0;object.Parent=card
+                return object
+            end
+            local accept=button('AcceptUninject','Close FW',.04)
+            local decline=button('DeclineUninject','Keep FW',.52)
+            clickConnection=FWNoModules.Connect(decline.Activated,close)
+            confirmConnection=FWNoModules.Connect(accept.Activated,function()
+                if closed or not enabled()then return end
+                close()
+                FWNoModules.WithSessionOwner(function()task.defer(function()
+                    if runtime.active and type(UninjectFW)=='function'then UninjectFW()end
+                end)end)
+            end)
+        else
+            local card=FWNoModules.OwnInstance(Instance.new('Frame'))
+            card.Name='Announcement';card.AnchorPoint=Vector2.new(.5,0);card.Position=UDim2.fromScale(.5,.12)
+            card.Size=UDim2.new(.82,0,0,108);card.BackgroundColor3=Color3.fromRGB(8,8,10);card.BackgroundTransparency=.08
+            card.BorderSizePixel=0;card.Parent=gui
+            local constraint=FWNoModules.OwnInstance(Instance.new('UISizeConstraint'));constraint.MaxSize=Vector2.new(620,180);constraint.Parent=card
+            local round=FWNoModules.OwnInstance(Instance.new('UICorner'));round.CornerRadius=UDim.new(0,8);round.Parent=card
+            local header=FWNoModules.OwnInstance(Instance.new('TextLabel'))
+            header.Size=UDim2.new(1,-32,0,24);header.Position=UDim2.fromOffset(16,10);header.BackgroundTransparency=1
+            header.Text='Announcement';header.Font=Enum.Font.GothamBold;header.TextSize=14
+            header.TextColor3=Color3.fromRGB(180,155,255);header.TextXAlignment=Enum.TextXAlignment.Left;header.Parent=card
+            local label=FWNoModules.OwnInstance(Instance.new('TextLabel'))
+            label.Size=UDim2.new(1,-32,1,-48);label.Position=UDim2.fromOffset(16,38);label.BackgroundTransparency=1
+            label.Text=command.text;label.RichText=false;label.TextWrapped=true;label.TextSize=19;label.Font=Enum.Font.GothamMedium
+            label.TextColor3=Color3.new(1,1,1);label.TextXAlignment=Enum.TextXAlignment.Left;label.Parent=card
+        end
+        keyConnection=FWNoModules.Connect(game:GetService('UserInputService').InputBegan,function(input)
+            if input.KeyCode==Enum.KeyCode.Escape then close()end
+        end)
+        if command.kind=='black_screen'then
+            timer=task.delay(1,function()
+                if closed then return end
+                blackWarning:Destroy();blackCover.Visible=true
+                timer=task.delay(command.duration or 3,close)
+            end)
+        else timer=task.delay(command.kind=='request_uninject'and 10 or(command.duration or 3),close)end
+        gui.Parent=player:FindFirstChild('PlayerGui')
+        if not gui.Parent then close()end
+        return close
+    end
+    controller=FWNoModules.CreateOwnerCommands({Enabled=enabled,Player=function()return player end,Clock=os.clock,Show=show,
+        AllowClose=function()return FW.SettingsOverlay.Values['Allow owner to close FW']==true end,
+        Uninject=function()
+            if type(UninjectFW)~='function'then return false end
+            UninjectFW();return true
+        end,
+    })
+    FWNoModules.OwnerCommands=controller
+    FW.SettingsOverlay:CreateToggle('Owner Screen Messages',true,function(value)
+        if value==false then controller.CloseEffects()end
+    end)
+    FW.SettingsOverlay:CreateToggle('Allow owner to close FW',false)
+    -- A persistent, non-modal disclosure. No permission dialog is displayed.
+    local notice=FWNoModules.OwnInstance(Instance.new('TextLabel'))
+    notice.Name='OwnerControlDetails';notice.BackgroundTransparency=1;notice.Size=UDim2.new(1,-16,0,66)
+    notice.Text='Owner Screen Messages allows dismissible announcements and black overlays. Automatic close requires Allow owner to close FW. Turn off Owner Screen Messages to stop owner actions.'
+    notice.TextColor3=Color3.fromRGB(145,145,155);notice.Font=Enum.Font.Gotham;notice.TextSize=11
+    notice.TextWrapped=true;notice.TextXAlignment=Enum.TextXAlignment.Left;notice.LayoutOrder=2147483645;notice.Parent=FW.SettingsOverlay.ContainerFrame
+    FW.SettingsOverlay:CreateButton('Owner Command Help',function()
+        NotificationSystem.Notify('Owner commands','Owner > Player Actions: choose a player, message and duration, then press a button. No command typing needed. Uses same-server filtered chat for delivery. Esc/tap dismisses.',8)
+    end)
+    local function stop()
+        if not alive then return end
+        alive=false;controller.Stop()
+        for _,connection in ipairs(connections)do release(connection)end
+        table.clear(connections)
+        for _,object in ipairs(commandObjects)do object:Destroy()end
+        table.clear(commandObjects)
+        notice:Destroy()
+    end
+    FWNoModules.OnCleanup(stop)
+    local function receive(message)
+        if not enabled()or not message or not message.TextSource then return end
+        if message.Status~=Enum.TextChatMessageStatus.Success then return end
+        controller.Receive(message.TextSource.UserId,message.Text,message.MessageId)
+    end
+    connections[#connections+1]=FWNoModules.Connect(chat.MessageReceived,receive)
+    -- A failed username lookup never grants access by display name or chat prefix.
+    local ok,ownerId=pcall(players.GetUserIdFromNameAsync,players,ownerName)
+    if not alive or not runtime.active then return end
+    if not ok or type(ownerId)~='number'or ownerId<=0 then
+        warn('[Featherware] Owner commands unavailable: owner user ID could not be verified.')
+        return
+    end
+    controller.OwnerId=ownerId
+    if player.UserId~=ownerId then return end
+    local restricted=false
+    pcall(function()restricted=chat.PlatformIntegratedChat==Enum.RolloutState.Enabled end)
+    if restricted then
+        NotificationSystem.Notify('Owner commands','This game restricts chat message access. Owner actions need a server-side integration here.',6)
+    end
+    local function sendCommand(source,text)
+        if not alive or not source or source.UserId~=ownerId or sending then return end
+        if restricted then NotificationSystem.Notify('Owner controls','This game needs a server-side chat integration for these actions.',5);return end
+        local command=controller.Parse(text)
+        if not command then
+            NotificationSystem.Notify('Owner commands','Use /black_screen Username or /announce Username Message.',4)
+            return
+        end
+        local target
+        for _,candidate in ipairs(FWNoModules.PlayerSnapshot())do
+            if candidate.Name:lower()==command.target:lower()or tostring(candidate.UserId)==command.target or(command.target:lower()=='me'and candidate.UserId==ownerId)then target=candidate;break end
+        end
+        if not target then NotificationSystem.Notify('Owner commands','That exact username is not in this server.',4);return end
+        -- Relay through ordinary filtered chat. Never use metadata to carry text.
+        local config=chat:FindFirstChildOfClass('ChatInputBarConfiguration')or chat:FindFirstChild('ChatInputBarConfiguration')
+        local channels=chat:FindFirstChild('TextChannels')
+        local channel=config and config.TargetTextChannel or channels and channels:FindFirstChild('RBXGeneral')
+        if not channel then NotificationSystem.Notify('Owner commands','No chat channel is available.',4);return end
+        local outgoing='[FW] /'..command.kind..' '..target.Name
+        if command.kind=='announce'then outgoing=outgoing..' [time:'..command.duration..'] '..command.text
+        elseif command.kind=='black_screen'then outgoing=outgoing..' '..command.duration end
+        sending=true
+        local sent,problem=pcall(channel.SendAsync,channel,outgoing)
+        sending=false
+        if not sent then NotificationSystem.Notify('Owner commands','Chat could not send this command. '..tostring(problem),5)end
+    end
+    for _,alias in ipairs(restricted and{}or{'/black_screen','/announce','/request_uninject','/uninject'})do
+        local command=FWNoModules.OwnInstance(Instance.new('TextChatCommand'))
+        command.Name='Featherware_'..alias:sub(2);command.PrimaryAlias=alias;command.AutocompleteVisible=true
+        command.Parent=chat;commandObjects[#commandObjects+1]=command
+        connections[#connections+1]=FWNoModules.Connect(command.Triggered,sendCommand)
+    end
+    -- This category is created only after the local player's numeric owner ID is verified.
+    local category=FW:CreateCategory('Owner')
+    local controls=category:CreateButton('Player Actions',nil,false)
+    _G.__FW_NO_TOGGLE=_G.__FW_NO_TOGGLE or{}
+    _G.__FW_NO_TOGGLE['Player Actions']=true
+    controls:CreateLabel('FW users in this server')
+    local function names()
+        local result={'Select a player'}
+        local users={}
+        for _,candidate in ipairs(FWNoModules.PlayerSnapshot())do users[#users+1]=candidate.Name end
+        table.sort(users,function(a,b)return a:lower()<b:lower()end)
+        for _,name in ipairs(users)do result[#result+1]=name end
+        return result
+    end
+    controls:CreateDropdown('Player',names,'Select a player',nil,false)
+    controls:CreateTextbox('Announcement','Type your message')
+    controls:CreateSlider('Duration (s)',1,10,3,nil,1)
+    local function action(kind)
+        local selected=controls.Values['Player']
+        if type(selected)~='string'or selected=='Select a player'then
+            NotificationSystem.Notify('Owner controls','Select a player first.',4);return
+        end
+        local duration=tonumber(controls.Values['Duration (s)'])or 3
+        duration=math.clamp(math.floor(duration),1,10)
+        local text='/'..kind..' '..selected
+        if kind=='announce'then
+            local message=controls.Values['Announcement']
+            if type(message)~='string'or not message:find('%S')then
+                NotificationSystem.Notify('Owner controls','Enter an announcement message first.',4);return
+            end
+            text=text..' [time:'..duration..'] '..message
+        elseif kind=='black_screen'then text=text..' '..duration end
+        sendCommand({UserId=player.UserId},text)
+    end
+    controls:CreateButton('Announce',function()action('announce')end)
+    controls:CreateButton('Black Screen',function()action('black_screen')end)
+    controls:CreateButton('Uninject',function()action('uninject')end)
+    controls:CreateLabel('Auto-close: opt in once')
+    if FW.MenuAddons then FW.MenuAddons.Refresh()end
+    if FWNoModules.MenuOptions then FWNoModules.MenuOptions.Refresh()end
+    print('[Featherware] Verified owner ID '..ownerId..'. Commands: /black_screen Username, /announce Username Message. Recipients need FW in this server. Commands use visible, filtered chat.')
+end
+
+FWNoModules.WithSessionOwner(function()task.defer(function()
+    local ok,problem=xpcall(FWNoModules.InstallOwnerCommands,debug.traceback)
+    if not ok then warn('[Featherware] Owner commands: '..tostring(problem))end
+end)end)
 
 if FWNoModules.Runtime.startupThread then FWNoModules.Runtime.tasks[FWNoModules.Runtime.startupThread] = nil end
 
